@@ -1,0 +1,16 @@
+__pycache__/
+.venv*/
+/runs/
+/.v5-build-*/
+/.beining-build-*/
+# Local case assets contain identifiable photographs and derived facial geometry.
+/case9/
+/beining-test/
+/results/
+/checkpoints/
+/outline_review.json
+*.onnx
+*.safetensors
+*.pth
+*.pt
+*.npz

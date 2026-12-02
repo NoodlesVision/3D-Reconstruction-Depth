@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>9 号 · V5 纹理与原照</title>
+<style>
+:root{font:16px/1.5 system-ui,sans-serif;color-scheme:dark;background:#152128;color:#e5edf0}
+body{max-width:1160px;margin:auto;padding:16px}h1{font-size:clamp(23px,3vw,34px);margin:0}p{margin:8px 0}a{color:#a7e9d8}
+section{padding:12px;background:#22313a;border-radius:8px;margin:12px 0}.tools{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+select,button{font:inherit;background:#304550;color:inherit;border:1px solid #718894;border-radius:4px;padding:3px 8px}button{cursor:pointer}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}figure{margin:0;text-align:center}figcaption{padding:4px;text-align:left}img{background:#202020;display:block;width:100%;height:clamp(200px,55vh,620px);object-fit:contain}
+.panel{overflow:auto}table{border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:4px 12px;border-bottom:1px solid #475962}td:first-child,th:first-child{text-align:left}
+.hint,small{font-size:14px;color:#c4d2d7}#status{color:#ffdc95}[hidden]{display:none!important}a:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #98ead1}
+@media(max-width:680px){body{padding:8px}.pair{gap:4px}img{height:clamp(170px,62vw,295px)}th,td{padding:3px 6px}}
+</style></head>
+<body><h1>V5 的纹理与原照有多接近？</h1>
+<p>左边是原始 Cross 照片的裁图；右边是把贴图真正画在同一张 V5 网格上的结果。两边没有叠图、额外打光或美颜。</p>
+<p><a href="../v5/viewer.html?lighting">打开可旋转的原照光色模型</a> · <a href="./lighting_audit/seam_comparison.png">原圈选脸颊对照</a> · <a href="./appearance.json">光色版测量</a> · <a href="../v5/viewer.html">原版 V5</a></p>
+<p id="status" role="status">正在读取本地测量…</p>
+<main hidden id="app">
+<section class="tools"><label>机位 <select id="view"><option value="F">正面 F</option><option value="L">左侧 L</option><option value="R">右侧 R</option></select></label>
+<label>范围 <select id="crop"><option value="">全头</option><option value="native_">原图像素的近侧脸颊</option></select></label>
+<label>右图 <select id="model"><option value="angle">对应机位的原照光色</option><option value="V5">原版 V5</option></select></label>
+<button id="blink" type="button" aria-pressed="false">切换右图为原照</button></section>
+<div class="pair"><figure><figcaption><a id="openPhoto" target="_blank" rel="noopener">原照（打开原尺寸）</a></figcaption><img id="photo" alt="原始照片裁图"></figure>
+<figure><figcaption><a id="openRender" target="_blank" rel="noopener">模型渲染（打开原尺寸）</a></figcaption><img id="render" alt="同机位模型或原照对照"></figure></div>
+<section><p id="decision"></p><p id="detail"></p><div class="panel"><table><thead><tr><th>所选机位的区域</th><th>V5：RGB 误差</th><th>所选：RGB 误差</th><th>V5：色差 ΔE76</th><th>所选：色差 ΔE76</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="hint">RGB 是 0–255 色阶的每通道平均绝对误差，不是相似度百分比；ΔE76 按 sRGB 估算，越小越接近。背景不计分。眉至下巴区域另报预先留出的 24×24 图像块。留出块来自这三张照片，不是独立的第四个视角。</p></section>
+<section><strong>普通 OBJ 软件也能用</strong><p><a href="./photo_F.zip" download>正面光色 ZIP</a> · <a href="./photo_L.zip" download>左侧光色 ZIP</a> · <a href="./photo_R.zip" download>右侧光色 ZIP</a> · <a href="../v5/head_textured.zip" download>V5 通用贴图 ZIP</a></p><p class="hint">前三个包各含同一网格和一张 8544 × 7520 PNG，分别优先还原对应原照，不会随角度变化。网页三维版则按观察方向连续过渡；两者都不是把照片盖在屏幕上。</p></section>
+</main>
+<script type="module">
+const $=s=>document.querySelector(s),region={head:'共同可见的头部',face:'眉至下巴',face_reserved:'眉至下巴：留出块',lip:'嘴唇',nose:'鼻部',eye_A:'近侧闭眼区域',eye_B:'近侧闭眼区域',native_cheek:'近侧脸颊：原图像素'};
+async function start(){
+ async function load(name){const resp=await fetch(name);if(!resp.ok)throw Error(`${name}: HTTP ${resp.status}`);return resp.json();}
+ const lighting=await load('./appearance.json');let photoOnRight=false;
+ function update(){
+  const view=$('#view').value, crop=$('#crop').value, model=$('#model').value, which=photoOnRight?'photo':model;
+  for(const [id,pic,link] of [['photo','photo','openPhoto'],['render',which,'openRender']]){
+    const url=`./${view}_${crop}${pic}.png`;$('#'+id).src=url;$('#'+link).href=url;
+  }
+  const names={photo:'原照',V5:'原版 V5',angle:'对应机位的原照光色'};
+  $('#openRender').textContent=names[which]+'（打开原尺寸）';
+  $('#blink').textContent=photoOnRight?'切回所选模型':'切换右图为原照';$('#blink').setAttribute('aria-pressed',String(photoOnRight));
+  const s=lighting.views[view],area=crop?'native_cheek':'face',row=s[area];
+  $('#detail').textContent=`${view} 机位 · ${region[area]}：V5 ${row.V5.rgb_mae.toFixed(2)} → ${names[model]} ${row[model].rgb_mae.toFixed(2)} 个 RGB 色阶。`;
+  const rows=$('#rows');rows.replaceChildren();
+  for(const [key,n] of Object.entries(region)){if(!s[key])continue;const tr=rows.insertRow();tr.insertCell().textContent=n;for(const m of ['rgb_mae','delta_E76'])for(const label of ['V5',model])tr.insertCell().textContent=s[key][label][m].toFixed(2);}
+ }
+ for(const id of ['view','crop','model'])$('#'+id).onchange=()=>{photoOnRight=false;update();};
+ $('#blink').onclick=()=>{photoOnRight=!photoOnRight;update();};
+ for(const im of document.querySelectorAll('img'))im.onerror=()=>{$('#status').hidden=false;$('#status').textContent='无法加载对照图片：'+im.src;};
+ $('#decision').textContent=lighting.passes?'原照光色版通过三机位留出区域及脸颊接缝检查；通用静态材质仍为 V5。':'原照光色版仍有未通过的验收项。';
+ update();$('#app').hidden=false;$('#status').hidden=true;
+}
+start().catch(e=>{$('#status').textContent='测量加载失败：'+e.message;console.error(e);});
+</script></body></html>

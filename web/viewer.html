@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>9 号头部重建 V5 · 三视图纹理融合</title>
+  <script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+  <style>
+    :root { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; background: #11161a; color: #e8edef; --border: #34414b; --muted: #a9b8c2; --accent: #b4e7d7; }
+    * { box-sizing: border-box; }
+    html { scrollbar-gutter: stable; }
+    body { margin: 0; }
+    main { width: min(100% - 64px, 1500px); margin: 36px auto; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+    h1 { margin: 0; font-size: clamp(25px, 3vw, 38px); font-weight: 650; letter-spacing: .025em; }
+    .download { background: var(--accent); color: #132c2b; text-decoration: none; white-space: nowrap; padding: 10px 15px; border-radius: 6px; font-weight: 650; }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1fr) 245px; gap: 16px; }
+    .stage { position: relative; height: clamp(410px, 70vh, 870px); min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: radial-gradient(ellipse at 50% 38%, #3b4a55 0%, #24313a 54%, #1a242b 100%); }
+    canvas { position: relative; z-index: 1; display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    #reference-image { position: absolute; pointer-events: none; z-index: 0; }
+    #status, .hint { position: absolute; z-index: 2; left: 12px; right: 12px; margin: 0; text-align: center; pointer-events: none; }
+    #status { top: 46%; color: #e1e8eb; }
+    #status.error { color: #ffc3b9; }
+    .hint { bottom: 12px; color: #d4dce1; font-size: 12px; }
+    aside { background: #1a232a; border: 1px solid var(--border); border-radius: 10px; padding: 17px; min-width: 0; align-self: start; }
+    section + section { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+    h2 { margin: 0 0 9px; font-size: 14px; font-weight: 620; }
+    .buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+    button { border: 1px solid #4c5c67; border-radius: 5px; background: #26343e; color: #ebf3f6; padding: 7px 5px; min-height: 36px; cursor: pointer; font: inherit; font-size: 13px; }
+    button[aria-pressed="true"] { background: #30524c; border-color: #78b7a7; color: #e4faf2; }
+    button:disabled { opacity: .56; cursor: default; }
+    a:focus-visible, button:focus-visible, canvas:focus-visible { outline: 2px solid #a4f1d9; outline-offset: 3px; }
+    .extra-view { margin-top: 7px; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .reference-toggle { width: 100%; margin-top: 5px; }
+    .overlay-opacity { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .overlay-opacity input { min-width: 0; width: 100%; accent-color: var(--accent); }
+    .overlay-opacity[hidden] { display: none; }
+    .stats { color: var(--muted); margin: 0; line-height: 1.5; font-size: 13px; }
+    .files { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
+    .files a { color: #b8e9e3; font-size: 13px; text-underline-offset: 3px; }
+    @media (max-width: 760px) {
+      main { width: calc(100% - 24px); margin: 15px auto 24px; }
+      header { margin-bottom: 12px; }
+      .workspace { grid-template-columns: 1fr; gap: 12px; }
+      .stage { height: clamp(320px, 59vh, 660px); }
+      aside { display: grid; grid-template-columns: 1fr 1fr; column-gap: 13px; row-gap: 12px; padding: 12px; }
+      section + section { border-top: 0; margin-top: 0; padding-top: 0; }
+      .model-info { grid-column: 1 / -1; border-top: 1px solid var(--border); padding-top: 10px; }
+      .files { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 6px; }
+      .download { font-size: 13px; padding: 8px 10px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>9 号头部重建 V5</h1>
+      <a class="download" href="./head_textured.zip" download>下载模型 ZIP</a>
+    </header>
+    <div class="workspace">
+      <div class="stage" aria-label="头部模型预览">
+        <img id="reference-image" alt="相同机位的头部原照裁图" hidden>
+        <canvas id="model" tabindex="0" aria-label="可拖拽旋转的三维头部模型" aria-describedby="control-hint"></canvas>
+        <p id="status" role="status" aria-live="polite">正在加载模型和头部贴图…</p>
+        <p id="control-hint" class="hint">拖拽旋转 · 滚轮或双指缩放</p>
+      </div>
+      <aside>
+        <section>
+          <h2>视角</h2>
+          <div class="buttons" aria-label="拍摄视角">
+            <button type="button" data-view="F" aria-pressed="true" disabled>正面 F</button>
+            <button type="button" data-view="L" aria-pressed="false" disabled>左侧 L</button>
+            <button type="button" data-view="R" aria-pressed="false" disabled>右侧 R</button>
+          </div>
+          <div class="extra-view">
+            <button type="button" data-view="T" aria-pressed="false" disabled>俯视</button>
+            <button type="button" class="view-reset" disabled>重置到正面</button>
+          </div>
+          <button data-marked-review type="button" class="reference-toggle" data-view="Q" aria-pressed="false" disabled>查看圈出的脸颊</button>
+          <div class="extra-view" aria-label="投影方式">
+            <button type="button" id="photo-mode" aria-pressed="true" disabled>原照机位</button>
+            <button type="button" id="orbit-mode" aria-pressed="false" disabled>自由观察</button>
+          </div>
+          <button type="button" id="reference-toggle" class="reference-toggle" aria-pressed="false" disabled>原照叠加</button>
+          <label class="overlay-opacity" hidden>模型透明度<input id="overlay-opacity" type="range" min="0" max="1" step="0.05" value="0.55"></label>
+        </section>
+        <section>
+          <h2>表面</h2>
+          <div id="light-panel" hidden>
+            <label><input id="capture-light" type="checkbox" checked> 原照光色（随观察方向）</label>
+            <p class="stats">取消勾选即为原版 V5。<a id="photo-comparison">原照对照与下载</a></p>
+          </div>
+          <div class="buttons" aria-label="表面样式">
+            <button type="button" data-mode="texture" aria-pressed="true" disabled>纹理</button>
+            <button type="button" data-mode="clay" aria-pressed="false" disabled>灰模</button>
+            <button type="button" data-mode="wire" aria-pressed="false" disabled>线框</button>
+          </div>
+        </section>
+        <section class="model-info">
+          <p class="stats" id="statistics">头部网格</p>
+          <p class="stats" id="texture-size" hidden></p>
+          <ul class="files">
+            <li data-marked-review><a href="./seam_comparison.png" target="_blank" rel="noopener">截图角度：V4 / V5 / 原照投影</a></li>
+            <li><a href="./capture_comparison.png" target="_blank" rel="noopener">正、左、右三个机位全图</a></li>
+            <li><a href="./seam_comparison.json">查看同机位接缝测量</a></li>
+          </ul>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OBJLoader } from './vendor/OBJLoader.js';
+    import { OrbitControls } from './vendor/OrbitControls.js';
+
+    const canvas = document.querySelector('#model');
+    const status = document.querySelector('#status');
+    const stage = canvas.parentElement;
+    const viewButtons = Array.from(document.querySelectorAll('[data-view]'));
+    const modeButtons = Array.from(document.querySelectorAll('[data-mode]'));
+    const reset = document.querySelector('.view-reset');
+    const photoMode = document.querySelector('#photo-mode');
+    const orbitMode = document.querySelector('#orbit-mode');
+    const overlayButton = document.querySelector('#reference-toggle');
+    const overlayOpacity = document.querySelector('#overlay-opacity');
+    const referenceImage = document.querySelector('#reference-image');
+    const controlsOrigin = new THREE.Vector3();
+    const math = THREE.MathUtils;
+    const up = new THREE.Vector3(0, 1, 0);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(33, 1, 0.01, 100);
+    const exactCamera = new THREE.PerspectiveCamera();
+    exactCamera.matrixAutoUpdate = false;
+    const hasReview = Boolean(document.querySelector('[data-view="Q"]'));
+    const withLighting = hasReview && new URLSearchParams(location.search).has('lighting');
+    const lightBox = document.querySelector('#capture-light');
+    let lighting, controls, renderer, head, framingRadius, selectedView = 'F';
+    let preferredMode = 'photo', comparing = false, capturing = false;
+    const referenceViews = new Map();
+    const previewMaterials = new Map();
+
+    async function read(path, type) {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error(`${path} (${response.status})`);
+      return response[type]();
+    }
+
+    function cameraTransform(pose) {
+      if (!Array.isArray(pose) || ![3, 4].includes(pose.length) ||
+          !pose.slice(0, 3).every(row => Array.isArray(row) && row.length === 4 && row.every(Number.isFinite))) return null;
+      return new THREE.Matrix4().set(...pose[0], ...pose[1], ...pose[2], 0, 0, 0, 1);
+    }
+
+    function getPoses(cameras, review) {
+      const views = cameras?.views ?? cameras ?? {};
+      const poses = new Map();
+      for (const view of ['F', 'L', 'R']) {
+        const record = views[view];
+        const pose = cameraTransform(record?.world_to_camera ?? record?.w2c ?? record);
+        if (pose) poses.set(view, { pose, record });
+      }
+      if (!review) return poses;
+      const pose = cameraTransform(review.world_to_camera);
+      if (!pose) throw new Error('标记处的复查机位无效。');
+      poses.set('Q', { pose, record: { intrinsics: review.intrinsics, frame_size_wh: [review.width, review.height] } });
+      return poses;
+    }
+
+    function matrix3(value) {
+      return Array.isArray(value) && value.length === 3 && value.every(row => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite))
+        ? new THREE.Matrix3().set(...value.flat()) : null;
+    }
+
+    function photoCalibration(record, reference) {
+      const intrinsics = matrix3(record?.intrinsics);
+      const transform = matrix3(record?.frame_from_native ?? record?.native_to_frame);
+      const sizes = transform ? record.native_size_wh : (record?.frame_size_wh ?? record?.native_size_wh);
+      if (!intrinsics || !Array.isArray(sizes) || sizes.length !== 2 || !sizes.every(value => Number.isFinite(value) && value > 0)) return null;
+      if (transform) intrinsics.premultiply(transform.invert());
+      const [w, h] = sizes;
+      const proposed = reference?.crop_xywh;
+      const valid = proposed?.length === 4 && proposed.every(Number.isFinite) && proposed.every((value, index) => index < 2 ? value >= 0 : value > 0) && proposed[0] + proposed[2] <= w && proposed[1] + proposed[3] <= h;
+      return { intrinsics: intrinsics.elements, crop: valid ? proposed : [0, 0, w, h], file: valid ? reference.file : null };
+    }
+
+    function render() {
+      lighting?.update(camera, capturing, selectedView, referenceViews, lightBox.checked, canvas);
+      renderer.render(scene, capturing ? exactCamera : camera);
+    }
+
+    function updateReference(reference, layout) {
+      const available = Boolean(reference?.file && layout && capturing);
+      if (!available) comparing = false;
+      overlayButton.disabled = !available;
+      overlayButton.setAttribute('aria-pressed', String(comparing));
+      overlayOpacity.parentElement.hidden = !comparing;
+      referenceImage.hidden = !comparing;
+      canvas.style.opacity = comparing ? overlayOpacity.value : '1';
+      if (!comparing) return;
+      if (referenceImage.getAttribute('src') !== reference.file) referenceImage.src = reference.file;
+      Object.assign(referenceImage.style, { left: `${layout.x}px`, top: `${layout.y}px`,
+        width: `${layout.width}px`, height: `${layout.height}px` });
+    }
+
+    function applyPhotoView(reference) {
+      const { intrinsics, crop, world, rawDistance, rawRadius } = reference;
+      const w = stage.clientWidth, h = stage.clientHeight;
+      const [cropX, cropY, cropWidth, cropHeight] = crop;
+      const scale = Math.min(w / cropWidth, h / cropHeight);
+      const width = scale * cropWidth, height = scale * cropHeight;
+      const x = (w - width) / 2, y = (h - height) / 2;
+      const cx = x + scale * (intrinsics[6] - cropX + .5);
+      const cy = y + scale * (intrinsics[7] - cropY + .5);
+      const near = Math.max(.0001, rawDistance - rawRadius * 2.5);
+      const far = rawDistance + rawRadius * 12;
+      exactCamera.near = near;
+      exactCamera.far = far;
+      exactCamera.matrix.copy(world);
+      exactCamera.matrixWorldNeedsUpdate = true;
+      exactCamera.updateMatrixWorld(true);
+      exactCamera.projectionMatrix.set(
+        2 * scale * intrinsics[0] / w, -2 * scale * intrinsics[3] / w, 1 - 2 * cx / w, 0,
+        -2 * scale * intrinsics[1] / h, 2 * scale * intrinsics[4] / h, 2 * cy / h - 1, 0,
+        0, 0, -(far + near) / (far - near), -2 * far * near / (far - near),
+        0, 0, -1, 0
+      );
+      exactCamera.projectionMatrixInverse.copy(exactCamera.projectionMatrix).invert();
+      updateReference(reference, { x, y, width, height });
+    }
+
+    function parseMtl(text) {
+      const descriptions = new Map();
+      let description;
+      for (const row of text.split(/\r?\n/)) {
+        const [key, ...values] = row.trim().split(/\s+/);
+        if (key === 'newmtl') {
+          description = { color: [1, 1, 1], textured: false };
+          descriptions.set(values.join(' '), description);
+        } else if (description && key === 'map_Kd') {
+          description.textured = true;
+        } else if (description && key === 'Kd' && values.length >= 3) {
+          const rgb = values.slice(0, 3).map(Number);
+          if (rgb.every(Number.isFinite)) description.color = rgb;
+        }
+      }
+      return descriptions;
+    }
+
+    function photoTexture(source, isTile = false) {
+      const texture = new THREE.Texture(source);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      if (isTile) {
+        texture.flipY = false;
+        texture.generateMipmaps = true;
+        texture.minFilter = THREE.LinearMipmapLinearFilter;
+      } else {
+        texture.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 4);
+      }
+      texture.needsUpdate = true;
+      return texture;
+    }
+
+    async function loadPhotoAtlas() {
+      const image = new Image();
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error('无法加载头部贴图 head.png。'));
+        image.src = './head.png';
+      });
+      const width = image.naturalWidth, height = image.naturalHeight;
+      const limit = renderer.capabilities.maxTextureSize;
+      canvas.dataset.atlasSize = `${width}x${height}`;
+      canvas.dataset.maxTextureSize = String(limit);
+      const sizeLabel = document.querySelector('#texture-size');
+      sizeLabel.textContent = `原尺寸贴图 ${width} × ${height}`;
+      sizeLabel.hidden = false;
+      if (width <= limit && height <= limit) {
+        canvas.dataset.textureUpload = 'single';
+        return { texture: photoTexture(image), tiles: [] };
+      }
+      // The border copies adjacent original texels, so linear filtering across
+      // each tile boundary is identical to filtering one native atlas.
+      const gutter = 32;
+      const span = Math.min(4096, limit) - 2 * gutter;
+      const tileCount = Math.ceil(width / span) * Math.ceil(height / span);
+      if (span <= 0 || tileCount + Number(withLighting) > renderer.capabilities.maxTextures || typeof createImageBitmap !== 'function') {
+        throw new Error(`此设备的单纹理上限为 ${limit} 像素，原尺寸图集为 ${width} × ${height}。可下载模型 ZIP 后查看。`);
+      }
+      const tiles = [];
+      for (let y = 0; y < height; y += span) {
+        for (let x = 0; x < width; x += span) {
+          const right = Math.min(x + span, width), bottom = Math.min(y + span, height);
+          const left = Math.max(x - gutter, 0), top = Math.max(y - gutter, 0);
+          const tileWidth = Math.min(width, right + gutter) - left;
+          const tileHeight = Math.min(height, bottom + gutter) - top;
+          const bitmap = await createImageBitmap(image, left, top, tileWidth, tileHeight, {
+            imageOrientation: 'flipY', premultiplyAlpha: 'none', colorSpaceConversion: 'none'
+          });
+          tiles.push({ texture: photoTexture(bitmap, true), right, bottom, left, top, width: tileWidth, height: tileHeight });
+        }
+      }
+      canvas.dataset.textureUpload = 'tiles';
+      canvas.dataset.textureTiles = String(tileCount);
+      return { texture: tiles[0].texture, tiles, width, height };
+    }
+
+    function applyTiledAtlas(material, atlas) {
+      const tiles = atlas.tiles;
+      if (!tiles.length) return;
+      // Tile positions are in PNG pixels, measured downward from the top left.
+      const scalar = value => `${value}.0`;
+      material.onBeforeCompile = shader => {
+        const declarations = [];
+        const samples = tiles.map((tile, index) => {
+          const sampler = index ? `headTile${index}` : 'map';
+          if (index) {
+            declarations.push(`uniform sampler2D ${sampler};`);
+            shader.uniforms[sampler] = { value: tile.texture };
+          }
+          const condition = index === tiles.length - 1 ? 'else' : `${index ? 'else ' : ''}if (headPixel.x < ${scalar(tile.right)} && headPixel.y < ${scalar(tile.bottom)})`;
+          const u = `(headPixel.x - ${scalar(tile.left)}) / ${scalar(tile.width)}`;
+          const v = `1.0 - (headPixel.y - ${scalar(tile.top)}) / ${scalar(tile.height)}`;
+          const uvScale = `vec2(1.0 / ${scalar(tile.width)}, -1.0 / ${scalar(tile.height)})`;
+          return `${condition} { headColor = textureGrad(${sampler}, vec2(${u}, ${v}), headDx * ${uvScale}, headDy * ${uvScale}); }`;
+        });
+        const replacement = `
+          vec2 headPixel = vec2(vMapUv.x * ${scalar(atlas.width)}, (1.0 - vMapUv.y) * ${scalar(atlas.height)});
+          vec2 headDx = dFdx(headPixel), headDy = dFdy(headPixel);
+          float headFootprint = max(1.0, max(length(headDx), length(headDy)));
+          float headMipGuard = min(1.0, 24.0 / headFootprint);
+          headDx *= headMipGuard;
+          headDy *= headMipGuard;
+          headPixel = clamp(headPixel, vec2(0.0), vec2(${scalar(atlas.width)} - 0.001, ${scalar(atlas.height)} - 0.001));
+          vec4 headColor;
+          ${samples.join('\n')}
+          diffuseColor *= headColor;
+        `;
+        shader.fragmentShader = declarations.join('\n') + '\n' +
+          shader.fragmentShader.replace('#include <map_fragment>', replacement);
+      };
+      material.customProgramCacheKey = () => `native-tiled-head-mip:${atlas.width}x${atlas.height}:${tiles.length}`;
+    }
+
+    function showSurface(mode) {
+      head.traverse(node => {
+        if (!node.isMesh) return;
+        const materialNames = node.userData.materialNames;
+        node.material = materialNames.length > 1
+          ? materialNames.map(name => previewMaterials.get(name)[mode])
+          : previewMaterials.get(materialNames[0])[mode];
+      });
+      for (const button of modeButtons) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+      canvas.dataset.surface = mode;
+      render();
+    }
+
+    function setView(view) {
+      const reference = referenceViews.get(view);
+      selectedView = view;
+      capturing = view !== 'Q' && preferredMode === 'photo' && Boolean(reference?.photo);
+      controls.enabled = !capturing;
+      if (reference) {
+        camera.position.copy(reference.position);
+        camera.up.copy(reference.up);
+      } else if (view === 'T') {
+        const front = referenceViews.get('F')?.position;
+        const distance = front?.length() ?? framingRadius * 3.4;
+        const pitch = math.degToRad(55);
+        camera.position.set(front?.x ?? 0, 0, front?.z ?? 1).normalize().multiplyScalar(distance * Math.cos(pitch));
+        camera.position.y = distance * Math.sin(pitch);
+        camera.up.copy(up);
+      } else {
+        const angle = math.degToRad({ F: 0, L: 34, R: -34 }[view]);
+        const distance = framingRadius * 3.4;
+        camera.position.set(distance * Math.sin(angle), 0, distance * Math.cos(angle));
+        camera.up.copy(up);
+      }
+      const distance = camera.position.length();
+      const fittedFov = 2 * Math.atan2(framingRadius * 1.12, distance * Math.min(1, camera.aspect));
+      camera.fov = math.clamp(math.radToDeg(fittedFov), 12, 80);
+      camera.near = Math.max(.005, distance / 500);
+      camera.far = distance + framingRadius * 40;
+      controls.target.copy(controlsOrigin);
+      camera.clearViewOffset();
+      if (view === 'Q') {
+        const { world, intrinsics, crop } = reference.photo;
+        const w = stage.clientWidth, h = stage.clientHeight;
+        const scale = Math.min(w / crop[2], h / crop[3]);
+        camera.fov = math.radToDeg(2 * Math.atan(h / (2 * scale * intrinsics[4])));
+        // Keep the screenshot's off-center lens and optical axis even when dragging.
+        camera.setViewOffset(w, h, scale * (crop[2] / 2 - intrinsics[6] - .5),
+          scale * (crop[3] / 2 - intrinsics[7] - .5), w, h);
+        const axis = new THREE.Vector3(0, 0, -1).transformDirection(world);
+        const depth = controlsOrigin.clone().sub(camera.position).dot(axis);
+        controls.target.copy(camera.position).addScaledVector(axis, depth);
+      }
+      camera.updateProjectionMatrix();
+      controls.minDistance = framingRadius * .24;
+      controls.maxDistance = Math.max(framingRadius * 15, distance * 4);
+      controls.update();
+      photoMode.setAttribute('aria-pressed', String(capturing));
+      orbitMode.setAttribute('aria-pressed', String(!capturing));
+      for (const button of viewButtons) button.setAttribute('aria-pressed', String(button.dataset.view === view));
+      canvas.dataset.view = view;
+      canvas.dataset.projection = capturing ? 'capture' : 'orbit';
+      if (capturing) applyPhotoView(reference.photo);
+      else updateReference(null);
+      render();
+    }
+
+    function setupModel(obj, descriptions, atlas, poses, references) {
+      head = new OBJLoader().parse(obj);
+      const flipCamera = new THREE.Matrix4().makeRotationX(Math.PI);
+      const orientation = flipCamera.clone().multiply(poses.get('F')?.pose ?? new THREE.Matrix4());
+      head.applyMatrix4(orientation);
+      const bounds = new THREE.Box3().setFromObject(head);
+      if (bounds.isEmpty()) throw new Error('OBJ 中没有网格。');
+      const center = bounds.getCenter(new THREE.Vector3());
+      const size = bounds.getSize(new THREE.Vector3());
+      const scale = 2 / Math.max(size.x, size.y, size.z);
+      const normalize = new THREE.Matrix4().makeScale(scale, scale, scale)
+        .multiply(new THREE.Matrix4().makeTranslation(-center.x, -center.y, -center.z));
+      const worldToDisplay = normalize.clone().multiply(orientation);
+      head.applyMatrix4(normalize);
+      framingRadius = bounds.getBoundingSphere(new THREE.Sphere()).radius * scale;
+      for (const [view, { pose, record }] of poses) {
+        const position = new THREE.Vector3().setFromMatrixPosition(pose.clone().invert()).applyMatrix4(worldToDisplay);
+        if (position.length() <= framingRadius) continue;
+        const cameraUp = new THREE.Vector3(-pose.elements[1], -pose.elements[5], -pose.elements[9]);
+        cameraUp.transformDirection(worldToDisplay);
+        const photo = photoCalibration(record, references?.views?.[view]);
+        if (photo) {
+          photo.world = worldToDisplay.clone().multiply(flipCamera.clone().multiply(pose).invert());
+          photo.rawDistance = position.length() / scale;
+          photo.rawRadius = framingRadius / scale;
+        }
+        referenceViews.set(view, { position, up: cameraUp, photo });
+      }
+      if (hasReview && !referenceViews.get('Q')?.photo) throw new Error('无法还原标记处的复查角度。');
+      canvas.dataset.cameraSource = ['F', 'L', 'R'].every(view => referenceViews.has(view)) ? 'reference' : 'orbit';
+
+      const side = document.documentElement.hasAttribute('data-open-top') ? THREE.FrontSide : THREE.DoubleSide;
+      const clay = new THREE.MeshStandardMaterial({ color: 0xbac4c8, roughness: .84, side });
+      const wire = new THREE.MeshBasicMaterial({ color: 0xa5deca, wireframe: true, side, toneMapped: false });
+      let triangles = 0;
+      head.traverse(node => {
+        if (!node.isMesh) return;
+        const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
+        node.userData.materialNames = sourceMaterials.map(material => {
+          const name = material?.name ?? '';
+          if (!previewMaterials.has(name)) {
+            const description = descriptions.get(name);
+            const map = (!description || description.textured) ? atlas.texture : null;
+            const color = map ? new THREE.Color(0xffffff) : new THREE.Color(...description.color);
+            const surface = new THREE.MeshBasicMaterial({ map, color, side, toneMapped: false, alphaTest: .1 });
+            if (map) {
+              applyTiledAtlas(surface, atlas);
+              lighting?.bind(surface);
+            }
+            previewMaterials.set(name, { texture: surface, clay, wire });
+          }
+          material?.dispose();
+          return name;
+        });
+        triangles += (node.geometry.index?.count ?? node.geometry.attributes.position.count) / 3;
+      });
+      const vertices = obj.match(/^v[ \t]+/gm)?.length ?? 0;
+      document.querySelector('#statistics').textContent = `${vertices.toLocaleString('zh-CN')} 个顶点 · ${triangles.toLocaleString('zh-CN')} 个三角面`;
+      canvas.dataset.triangles = String(triangles);
+      scene.add(head);
+    }
+
+    function resize() {
+      const width = stage.clientWidth, height = stage.clientHeight;
+      if (!width || !height) return;
+      renderer.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      if (head && selectedView) setView(selectedView);
+      else render();
+    }
+
+    async function start() {
+      renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+      renderer.setClearColor(0x000000, 0);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      camera.position.set(0, 0, 5);
+      controls = new OrbitControls(camera, canvas);
+      controls.enablePan = false;
+      controls.addEventListener('change', render);
+      controls.addEventListener('start', () => {
+        selectedView = '';
+        canvas.dataset.view = 'free';
+        for (const button of viewButtons) button.setAttribute('aria-pressed', 'false');
+      });
+      const startFreeObservation = () => {
+        if (!capturing) return;
+        preferredMode = 'orbit';
+        setView(selectedView);
+      };
+      canvas.addEventListener('pointerdown', startFreeObservation, true);
+      canvas.addEventListener('wheel', startFreeObservation, { capture: true, passive: true });
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x5d6771, 1.6));
+      const light = new THREE.DirectionalLight(0xffffff, 2.3);
+      light.position.set(2.5, 3.5, 5);
+      scene.add(light);
+      new ResizeObserver(resize).observe(stage);
+      resize();
+      const [obj, mtl, atlas, cameras, references, review, fields] = await Promise.all([
+        read('./head.obj', 'text'), read('./head.mtl', 'text'),
+        loadPhotoAtlas(),
+        read('./camera.json', 'json'), read('./reference.json', 'json'), hasReview ? read('./review_camera.json', 'json') : null,
+        withLighting ? import('../photo_lighting/photo_appearance.js').then(m => m.loadPhotoAppearance()) : null
+      ]);
+      lighting = fields;
+      if (lighting) {
+        document.querySelector('#photo-comparison').href = '../photo_lighting/viewer.html';
+        document.querySelector('#light-panel').hidden = false;
+        lightBox.onchange = render;
+      }
+      setupModel(obj, parseMtl(mtl), atlas, getPoses(cameras, review), references);
+      for (const button of viewButtons) {
+        button.disabled = false;
+        button.addEventListener('click', () => setView(button.dataset.view));
+      }
+      for (const button of modeButtons) {
+        button.disabled = false;
+        button.addEventListener('click', () => showSurface(button.dataset.mode));
+      }
+      photoMode.disabled = ![...referenceViews.values()].some(value => value.photo);
+      orbitMode.disabled = false;
+      photoMode.addEventListener('click', () => {
+        preferredMode = 'photo';
+        setView(selectedView !== 'Q' && referenceViews.get(selectedView)?.photo ? selectedView : 'F');
+      });
+      orbitMode.addEventListener('click', () => {
+        preferredMode = 'orbit';
+        if (selectedView) setView(selectedView);
+      });
+      overlayButton.addEventListener('click', () => {
+        comparing = !comparing;
+        if (capturing) applyPhotoView(referenceViews.get(selectedView).photo);
+      });
+      overlayOpacity.addEventListener('input', () => { canvas.style.opacity = overlayOpacity.value; });
+      reset.disabled = false;
+      reset.addEventListener('click', () => {
+        preferredMode = 'photo';
+        setView('F');
+      });
+      setView(hasReview && location.hash === '#cheek' ? 'Q' : 'F');
+      showSurface('texture');
+      status.hidden = true;
+      canvas.dataset.ready = 'true';
+    }
+
+    start().catch(error => {
+      status.className = 'error';
+      status.textContent = `模型加载失败：${error.message ?? '请确认头部模型和贴图文件可读取。'}`;
+      console.error(error);
+    });
+  </script>
+</body>
+</html>
