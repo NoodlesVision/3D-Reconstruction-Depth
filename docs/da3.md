@@ -1,6 +1,6 @@
-# 可选：从三张原照重新推理 DA3-LARGE
+# 从三张原照推理 DA3-LARGE
 
-这里是从照片而**不读深度缓存**的环境指南。[主文档](../README.md)介绍批量运行和浏览器预览。原照始终在本机推理，不发往模型托管网站。
+环境就绪后，可使用[项目入口](../README.md#从原照重建)从三张原照生成带纹理的网格。
 
 ## 准备独立的 CUDA 环境
 
@@ -49,25 +49,4 @@ curl -fL https://github.com/yakhyo/mediapipe-face-mesh-onnx/releases/download/we
 | `face-parsing.onnx` | `0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f` |
 | `face_mesh_Nx3x192x192.onnx` | `3ca77cf59c18e4da0eccb46695bf604683fa564253e3385892981a5c274fb10f` |
 
-`face-alignment` 首次使用会下载上游的 S3FD 与 2DFAN 权重到本地 PyTorch 缓存。离线运行前须预热这两份缓存；下载依赖不上传照片。权重许可及用途限制请以各模型上游为准。完成后运行[批量重建命令](../README.md#2-从原照重建)。
-
-## 持有授权数据时：历史个案复现
-
-**完整重建**（项目根目录；从原照到可查看的 OBJ，不读取 `case9/depth`）：
-
-```bash
-python run_v5.py --checkpoint "$DEPS/checkpoint" --output runs/case9-from-photos
-```
-
-如果后段烘焙和 GPU 推理分别在两个环境，用 CPU 环境运行入口，并传 `--depth-python /绝对路径/到/CUDA环境/bin/python`。该子进程需能导入上面的 DA3 源码和推理依赖。加 `--with-photo-lighting` 可一起导出可选光色。若跨 GPU、驱动或数值库，浮点结果及文件指纹可能有差异；复核参考材质需要原有的私有缓存，本仓库不包含该缓存。
-
-**只保存预测供研究**（新目录；不会覆盖交付的深度缓存）：
-
-```bash
-python src/whole_image_depth.py \
-  --source case9/photos --checkpoint "$DEPS/checkpoint" \
-  --resolution 896 --side-pitch -0.684685 0.324631 \
-  --output runs/da3-depth
-```
-
-每个 `F/L/R.npz` 含 `depth`、`confidence`、`valid`、`intrinsics`、`predicted_world_to_camera`、微调后的 `world_to_camera`、`native_to_frame` 和原图尺寸；`report.json` 记录权重修订、图像指纹、尺寸与单位。两侧俯仰量和分辨率是本案例的复现参数，不是其他采集装置的通用标定。
+`face-alignment` 首次使用会下载上游的 S3FD 与 2DFAN 权重到本地 PyTorch 缓存。离线运行前须预热这两份缓存；下载依赖不上传照片。权重许可及用途限制请以各模型上游为准。完成后运行[批量重建命令](../README.md#从原照重建)。

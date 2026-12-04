@@ -16,6 +16,7 @@ from beining_display_crown import display_crown
 from beining_inputs import VIEWS, write_json
 from beining_overlap import bake_overlap, feature_support, material_plan
 from beining_exposure import fit_exposure
+from beining_forehead import refine_forehead
 from file_hash import digest
 from harmonize_head_texture import surface_samples
 from texture_head_case9 import (UNOBSERVED, load_camera, primary_normals, project, rasterize, read_mask, read_mesh,
@@ -131,14 +132,12 @@ def protect_features(atlas, provenance, vertices, faces, uv, uv_faces, crown, ca
             "exposure_blur_sigma_frame_px": float(sigma), "maximum_exposure_change_0_255": 6.4}
 
 
-def display_geometry(mesh, depth, camera, geom, sources, atlas, native_uv, *, trim_top):
+def measure_upper_collar(mesh, depth, camera, geom, sources, atlas, native_uv):
     if "depth_supported" not in mesh or mesh["crown_face_mask"].any():
-        raise ValueError("Display refinement requires a photographic base built with --open-top")
+        raise ValueError("Expected a supported open photographic base")
     vertices, faces, uv = (mesh[k] for k in ("vertices", "faces", "uv"))
     if "uv_faces" in mesh and not np.array_equal(mesh["uv_faces"], faces):
         raise ValueError("Expected the original angular body chart")
-    if not trim_top:
-        return mesh, {"status": "original_edge", "added_triangles": 0}
     landmarks = local_observations(depth/"F.npz", sources["F"], list(range(17, 48)))[0]
     keep, body = np.unique(faces, return_inverse=True)
     measured = {"vertices": vertices[keep], "faces": body.reshape(-1, 3).astype(np.int32),
@@ -146,10 +145,10 @@ def display_geometry(mesh, depth, camera, geom, sources, atlas, native_uv, *, tr
     samples = sample_rgb(atlas, (native_uv[keep]*[1, -1]+[0, 1])*atlas.shape[1::-1]-.5)
     supported = np.max(np.abs(samples-UNOBSERVED), axis=1) > 4
     return display_crown(measured, camera["F"], geom["pivot_in_front_camera"], landmarks, supported,
-                         (geom["angular_grid_wh"], geom["angular_limits_degrees"]), open_top=True)
+                         (geom["angular_grid_wh"], geom["angular_limits_degrees"]))
 
 
-def refine(model, inputs, output, *, trim_top=False):
+def refine(model, inputs, output):
     if (output.exists() or output.is_symlink() or output.resolve().is_relative_to(model.resolve())
             or inputs.name != model.name or not inputs.name.isascii() or not inputs.name.isdecimal()):
         raise ValueError("Expected a matching eligible case and an unused display output outside the original model")
@@ -181,9 +180,8 @@ def refine(model, inputs, output, *, trim_top=False):
     detail = {"features": feature, "joint_photo_geometry_applied": fit.get("applied", False)}
     if detail["joint_photo_geometry_applied"]:
         geom["nose_correction"] = True
-    mesh, audit = display_geometry(mesh, depth, camera, geom, sources, atlas, native_uv, trim_top=trim_top)
     detail["previous_crown"] = geom["crown_repair"]
-    geom["crown_repair"] = audit
+    geom["crown_repair"] = {"status": "original_edge", "added_triangles": 0}
     repaired_mesh = dict(mesh, uv=mesh["uv"]*(1-2*inset)+inset)
     geometry, surface = mesh["vertices"], mesh["faces"]
     q, z = project(geometry, front.intrinsics, front.world_to_camera)
@@ -205,6 +203,8 @@ def refine(model, inputs, output, *, trim_top=False):
     plan = material_plan(atlas, provenance, planned, repaired_mesh, cameras, inputs, sources, field, regions, static_only)
     atlas, provenance, overlap = bake_overlap(atlas, provenance, plan, repaired_mesh, cameras, texture["gutter_texels"])
     atlas, overlap["static_exposure"] = fit_exposure(atlas,repaired_mesh,cameras,inputs,sources,field,planned)
+    atlas, provenance, overlap["lateral_forehead"] = refine_forehead(
+        atlas, provenance, planned, repaired_mesh, cameras, inputs, sources, field)
     fusion["overlap_repair"] = "overlap_report.json"
     geom.update(display_refinement=detail, vertex_count=len(mesh["vertices"]), triangle_count=len(mesh["faces"]))
     texture["display_geometry"] = "Source-density and visibility statistics describe the photographic bake before display finishing."
@@ -218,10 +218,7 @@ def refine(model, inputs, output, *, trim_top=False):
         out = Path(tmp)/"scene"
         shutil.copytree(model, out, ignore=shutil.ignore_patterns(*skip))
         v, f, u = (mesh[k] for k in ("vertices", "faces", "uv"))
-        if trim_top:
-            np.savez_compressed(out/"mesh.npz", **mesh)
-        else:
-            shutil.copyfile(model/"mesh.npz", out/"mesh.npz")
+        shutil.copyfile(model/"mesh.npz", out/"mesh.npz")
         write_obj(out, v, f, u*(1-2*inset)+inset, mesh.get("uv_faces", f), primary_normals(v, f))
         Image.fromarray(atlas).save(out/"head.png", compress_level=3)
         Image.fromarray(provenance).save(out/"detail_source.png", compress_level=3)
@@ -241,7 +238,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "inputs", "output"):
         parser.add_argument("--"+name, type=Path, required=True)
-    parser.add_argument("--trim-top", action="store_true")
     args = parser.parse_args()
     cv2.setNumThreads(2)
-    refine(args.model, args.inputs, args.output, trim_top=args.trim_top)
+    refine(args.model, args.inputs, args.output)

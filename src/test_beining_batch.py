@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,17 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image
 
 import run_beining
 from anchor_front_head_texture import feature_flags
 from audit_head_fusion import filtered_render, mip_chain
 from beining_camera_fit import fit_facemesh, fit_side, local_observations, projection
-from beining_crown_texture import paint_crown, texture_band
 from beining_display import feature_field
-from beining_display_crown import display_crown, trim_unseen_flanks
+from beining_display_crown import trim_unseen_flanks
 from beining_inputs import FEATURES, eligible, triplet
-from complete_head_crown import edge_counts
 from file_hash import digest
 from fuse_head_case9 import make_mesh
 
@@ -35,49 +33,6 @@ class TestBeiningBatch(unittest.TestCase):
         self.assertGreater(after.max(), 90)
         self.assertAlmostEqual(after.min(), angle.min())
         np.testing.assert_array_equal(new[np.abs(after) < 70], vv[np.abs(angle) < 70])
-
-    def test_patch_crown_uses_only_photographic_hair_and_preserves_measured_chart(self):
-        x, y = np.meshgrid(np.arange(512), np.arange(512))
-        head = (x > 35) & (x < 480) & (y > 22) & (y < 461)
-        hair = head & (y < 128)
-        skin = [177, 130, 102]
-        photo = np.empty((512, 512, 3), np.uint8)
-        photo[:] = skin
-        fibers = (39+11*np.sin(.65*x+.19*y)+5*np.cos(.17*x-.23*y)).astype(np.uint8)
-        photo[hair] = fibers[hair, None]+[0, 3, 5]
-        geo = np.array([[0, 4, 1], [1, 4, 5], [1, 5, 2], [2, 5, 6], [2, 6, 3], [3, 6, 7],
-                        [3, 7, 0], [0, 7, 4], [0, 1, 2], [2, 3, 0]], np.int32)
-        uv = np.array([[.15,.22],[.38,.22],[.38,.46],[.15,.46],[.11,.16],[.43,.16],[.43,.55],[.11,.55],
-                       [.51,.12],[.97,.12],[.97,.70],[.51,.70]])
-        uv_faces = geo.copy()
-        uv_faces[-2:] += 8
-        mesh = {"faces": geo, "uv_faces": uv_faces, "uv": uv, "crown_face_mask": np.arange(len(geo)) >= 8}
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)
-            (p/"photos").mkdir()
-            sources = {}
-            for v in "FLR":
-                image, mask = p/"photos"/f"{v}_img_cross.jpg", p/f"hair_{v}.png"
-                Image.fromarray(photo).save(image, quality=97)
-                Image.fromarray(255*hair.astype(np.uint8)).save(mask)
-                Image.fromarray(255*head.astype(np.uint8)).save(p/f"mask_{v}.png")
-                sources[v] = {"sha256": digest(image), "hair_mask_sha256": digest(mask), "native_wh": [512, 512],
-                              "landmarks68_native": [[256, 200]]*68}
-            atlas = np.full((512, 512, 3), skin, np.uint8)
-            labels = np.ones(atlas.shape[:2], np.uint8)
-            report, _ = paint_crown(atlas, labels, mesh, 3, p, sources)
-            np.testing.assert_array_equal(atlas[110, 150], skin)
-            self.assertTrue(np.all(labels[:, :230] == 1))
-            center = atlas[210:355, 310:430]
-            self.assertLess(float(center.mean()), 60)
-            self.assertGreater(float(texture_band(center).mean()), 1)
-            self.assertGreater(report["direct_exemplar_fraction"], .90)
-            for r in report["candidate_patches"]:
-                tx, ty, w, h = r["native_xywh"]
-                self.assertTrue(hair[ty:ty+h, tx:tx+w].all())
-            Image.fromarray(255*head.astype(np.uint8)).save(p/"hair_F.png")
-            with self.assertRaisesRegex(ValueError, "unbound crown hair mask"):
-                paint_crown(atlas, labels, mesh, 3, p, sources)
 
     def test_uv_island_join_does_not_blur_photographed_rim_into_empty_atlas(self):
         atlas = np.zeros((128, 512, 3), np.uint8)
@@ -101,29 +56,7 @@ class TestBeiningBatch(unittest.TestCase):
         self.assertLess(mask[29, 69], .6)
         self.assertEqual(mask[65, 17], 0)
 
-    def test_display_crown_shares_a_clean_rim_and_keeps_the_lower_back_open(self):
-        yaw = np.deg2rad(np.linspace(-113, 118, 49))
-        top = -1+.07*np.sin(7*yaw)
-        ring = np.column_stack((np.sin(yaw), top, -np.cos(yaw)))
-        xyz = np.vstack((ring, ring+[0, 1.8, 0]))
-        n = len(ring)
-        i = np.arange(n-1)
-        faces = np.vstack((np.c_[i, i+n, i+1], np.c_[i+1, i+n, i+n+1])).astype(np.int32)
-        u = np.linspace(.18, .80, n)
-        uv = np.vstack((np.c_[u, .8+0*u], np.c_[u, .2+0*u]))
-        landmarks = np.zeros((68, 3))
-        landmarks[42:48, 0] = .5
-        result, audit = display_crown({"vertices": xyz, "faces": faces, "uv": uv},
-                                         {"world_to_camera": np.eye(4)}, [0, 0, 0], landmarks)
-        _, edges, _, count, winding = edge_counts(result["faces"])
-        self.assertFalse(np.any((count > 2) | ((count == 2) & (winding != 0))))
-        self.assertGreater(audit["open_edges_above_cut_before"], 0)
-        self.assertEqual(audit["open_edges_above_cut_after"], 0)
-        self.assertGreater((count == 1).sum(), 0)
-        self.assertTrue(np.all(result["vertices"][edges[count == 1], 1] >= audit["cut_height"]-1e-8))
-        self.assertEqual(result["crown_face_mask"].sum(), audit["added_triangles"])
-
-    def test_all_sets_include_one_unless_skipped_and_preserve_nonstandard_side_order(self):
+    def test_all_sets_include_one_and_preserve_nonstandard_side_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("10", "7", "1", "notes"):
@@ -136,7 +69,6 @@ class TestBeiningBatch(unittest.TestCase):
             for v in "FLR":
                 (root/"1"/f"{v}_img_cross.jpg").touch()
             self.assertEqual([p.name for p in eligible(root)], ["1", "7", "10"])
-            self.assertEqual([p.name for p in eligible(root, skip_one=True)], ["7", "10"])
             self.assertEqual(triplet(root/"1")["R"].name, "R_img_cross.jpg")
             self.assertEqual([p.name for p in triplet(root / "7").values()], ["cross03.jpg", "cross2.jpg", "cross4.jpg"])
             standard = [f"{v}_img_cross.jpg" for v in "FLR"]
@@ -171,15 +103,52 @@ class TestBeiningBatch(unittest.TestCase):
                             inputs = cwd/"inputs"
                             inputs.mkdir()
                             (inputs/"batch.json").write_text('{"sets": ["0"]}')
-                        if cmd[1].name == "beining_delivery.py":
+                        if cmd[1].name == "beining_rim.py":
+                            self.assertEqual(cmd[cmd.index("--base")+1], cwd/"display")
+                            self.assertEqual(cmd[cmd.index("--inputs")+1], cwd/"inputs")
                             (cwd/"results").mkdir()
 
                     with patch.object(run_beining.subprocess, "run", side_effect=execute):
                         run_beining.run(SimpleNamespace(source=source, output=output, checkpoint=checkpoint,
-                                                        parser=parser, outline_review=manifest, face_mesh=None,
-                                                        skip_one=False, refine_display=True, trim_top=False))
+                                                        parser=parser, outline_review=manifest, face_mesh=None))
                     self.assertTrue(output.is_dir())
                     self.assertEqual((output/"outline_review.json").is_file(), manifest is not None)
+
+    def test_explicit_triplet_keeps_the_view_order_and_source_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photos = [root/f"capture-{view}.bmp" for view in "FLR"]
+            for view, file in zip("FLR", photos):
+                file.write_bytes(view.encode())
+            checkpoint, parser = root/"weights", root/"parser.onnx"
+            checkpoint.mkdir()
+            parser.touch()
+            output = root/"delivered"
+
+            def execute(cmd, *, cwd, **_):
+                if cmd[1].name == "beining_inputs.py":
+                    self.assertEqual(cmd[cmd.index("--case")+1], "15")
+                    staged = cmd[cmd.index("--source")+1]/"15"
+                    views = {}
+                    for view, photo in zip("FLR", photos):
+                        alias = staged/f"{view}_img_cross.jpg"
+                        self.assertEqual(alias.read_bytes(), photo.read_bytes())
+                        views[view] = {"sha256": digest(alias)}
+                    inputs = cwd/"inputs"
+                    (inputs/"15").mkdir(parents=True)
+                    (inputs/"15"/"sources.json").write_text(json.dumps({"views": views}))
+                    (inputs/"batch.json").write_text('{"sets":["15"]}')
+                if cmd[1].name == "beining_rim.py":
+                    (cwd/"results").mkdir()
+
+            with patch.object(run_beining.subprocess, "run", side_effect=execute):
+                run_beining.run(SimpleNamespace(source=root/"missing-default-source", output=output,
+                                                checkpoint=checkpoint, parser=parser, outline_review=None,
+                                                face_mesh=None, case=["15"], photos=photos))
+            report = json.loads((output/"input_selection.json").read_text())
+            self.assertEqual(report["case"], "15")
+            for view, photo in zip("FLR", photos):
+                self.assertEqual(report["views"][view], {"source_file": str(photo), "sha256": digest(photo)})
 
     def test_new_feature_anchors_move_with_the_capture_without_the_old_strand(self):
         camera = SimpleNamespace(photo=np.zeros((90, 60, 3), np.uint8), depth=np.ones((90, 60)),

@@ -1,11 +1,15 @@
-"""Finish an occluded upper head for display, without treating the new cap as a measurement."""
+"""Measure a continuous supported upper collar and clip a mesh along its edges."""
 
 import numpy as np
 from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from complete_head_crown import UnsupportedCrown, edge_counts, place_cap_uv
+from mesh_topology import edge_counts
+
+
+class UnsupportedCrown(ValueError):
+    """The observed upper surface cannot support a collar."""
 
 
 class UnsupportedFlank(UnsupportedCrown):
@@ -158,22 +162,6 @@ def trim_unseen_flanks(local, faces, uv, supported, grid, eye_and_nose_heights=N
                 **pending}
 
 
-def simple_ring(ring):
-    end = np.roll(ring, -1, axis=0)
-    lo, hi = np.minimum(ring, end), np.maximum(ring, end)
-    for i in range(len(ring)-2):
-        js = np.arange(i+2, len(ring)-(i == 0))
-        js = js[np.all((lo[js] <= hi[i]) & (hi[js] >= lo[i]), axis=1)]
-        if not len(js):
-            continue
-        ab, cd = end[i]-ring[i], end[js]-ring[js]
-        ac, ad = ring[js]-ring[i], end[js]-ring[i]
-        if np.any((np.cross(ab, ac)*np.cross(ab, ad) <= 0) &
-                  (np.cross(cd, -ac)*np.cross(cd, end[i]-ring[js]) <= 0)):
-            return False
-    return True
-
-
 def check_open_rim(vertices, faces, rim, normal, offset):
     rim = np.asarray(rim)
     if (rim.ndim != 1 or rim.dtype.kind not in "iu" or len(rim) < 3 or len(np.unique(rim)) != len(rim)
@@ -197,7 +185,7 @@ def check_open_rim(vertices, faces, rim, normal, offset):
             "rim_height_range_relative_to_head": float(np.ptp(signed[rim])/scale)}
 
 
-def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None, *, open_top=False):
+def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None):
     vertices, faces, uv = (mesh[k] for k in ("vertices", "faces", "uv"))
     if "uv_faces" in mesh and not np.array_equal(faces, mesh["uv_faces"]):
         raise UnsupportedCrown("Expected a single observed angular chart")
@@ -214,8 +202,6 @@ def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None,
         try:
             local, faces, uv, photo_support, flank = trim_unseen_flanks(local, faces, uv, photo_support, grid, heights)
         except UnsupportedFlank as exc:
-            if not open_top:
-                raise
             upper = (np.min(landmarks[17:27]@axes[1]), heights[0])
             try:
                 local, faces, uv, photo_support, flank = trim_unseen_flanks(local, faces, uv, photo_support, grid, upper)
@@ -227,7 +213,7 @@ def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None,
     pivot = np.asarray(pivot) @ axes.T
     brow = np.min(landmarks[17:27] @ axes[1])
     excluded = 0
-    if open_top and "depth_supported" in mesh:
+    if grid is not None and "depth_supported" in mesh:
         (w, h), _ = grid
         at = lambda u: (np.rint((.975-u[:, 1])*(h-1)/.95).astype(int),
                         np.rint((u[:, 0]-.025)*(w-1)/.95).astype(int))
@@ -248,26 +234,23 @@ def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None,
     front_arc = np.abs(np.arctan2(centered[:, 0], -centered[:, 2])) < np.deg2rad(100)
     span_y = np.ptp(local[:, 1])
     candidates = []
-    if open_top:
-        yaw = np.rad2deg(np.arctan2(centered[:, 0], -centered[:, 2]))
-        tops = []
-        for angle in range(-72, 73, 6):
-            in_strip = (np.abs(yaw-angle) <= 3.2) & (local[:, 1] < brow)
-            if photo_support is not None:
-                in_strip &= photo_support
-            if in_strip.any():
-                tops.append(float(np.quantile(local[in_strip, 1], .01)))
-        if len(tops) < 23:
-            raise UnsupportedCrown("Insufficient measured forehead span for a level open cut")
-        # Begin at the lowest onset of reliable data across the frontal arc.
-        # Step down only to get a single, supported rim; never bridge a notch.
-        start = max(high, max(tops))
-        stop = brow-.10*(brow-high)
-        if start >= stop:
-            raise UnsupportedCrown("The observed gap reaches too close to the brows for a safe trim")
-        cuts = np.arange(start, stop, max(.006*span_y, (stop-start)/48))
-    else:
-        cuts = high + np.array([.20,.25,.30,.35,.40,.45,.50,.55,.60,.65])*(brow-high)
+    yaw = np.rad2deg(np.arctan2(centered[:, 0], -centered[:, 2]))
+    tops = []
+    for angle in range(-72, 73, 6):
+        in_strip = (np.abs(yaw-angle) <= 3.2) & (local[:, 1] < brow)
+        if photo_support is not None:
+            in_strip &= photo_support
+        if in_strip.any():
+            tops.append(float(np.quantile(local[in_strip, 1], .01)))
+    if len(tops) < 23:
+        raise UnsupportedCrown("Insufficient measured forehead span for a level open cut")
+    # Begin at the lowest onset of reliable data across the frontal arc.
+    # Step down only to get a single, supported rim; never bridge a notch.
+    start = max(high, max(tops))
+    stop = brow-.10*(brow-high)
+    if start >= stop:
+        raise UnsupportedCrown("The observed gap reaches too close to the brows for a safe trim")
+    cuts = np.arange(start, stop, max(.006*span_y, (stop-start)/48))
     for cut in cuts:
         if cut <= flank.get("required_cut_below_y", -np.inf):
             continue
@@ -281,9 +264,8 @@ def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None,
                 continue
         # Prefer the highest fully coloured collar. For heavy occlusion choose
         # the best supported continuous section, never isolated jagged tips.
-        rank = 0 if unsupported is None or unsupported <= .0015 else 1+round(100*unsupported)
-        candidates.append((0 if open_top else rank, cut, unsupported))
-    for _, cut, unsupported in sorted(candidates):
+        candidates.append((cut, unsupported))
+    for cut, unsupported in candidates:
         try:
             kept, body, body_uv, seam = section(local, faces, uv, cut)
         except UnsupportedCrown:
@@ -293,86 +275,19 @@ def display_crown(mesh, camera, pivot, landmarks, photo_support=None, grid=None,
         arc = yaw[-1] - yaw[0]
         if not (np.deg2rad(148) < abs(arc) < np.deg2rad(330) and rim[:, 1].min() < 0):
             continue
-        if open_top:
-            graph = coo_matrix((np.ones(body.size, bool), (body.ravel(), body[:, [1, 2, 0]].ravel())),
-                               shape=(len(kept), len(kept)))
-            if connected_components(graph, directed=False, return_labels=False) != 1:
-                continue
-            world = (kept @ axes-frame[:3, 3]) @ np.linalg.inv(frame[:3, :3]).T
-            normal = axes[1] @ frame[:3, :3]
-            offset = cut - axes[1] @ frame[:3, 3]
-            mesh = {"vertices": world, "faces": body, "uv": body_uv, "top_rim_indices": seam,
-                    "crown_face_mask": np.zeros(len(body), bool)}
-            return mesh, {"status": "open_trim", "method": "level cut at the first continuous measured upper rim; no lid",
-                          "added_triangles": 0, "cut_height": float(cut), "first_observed_cut": float(start),
-                          "plane_normal_world": normal.tolist(), "plane_offset_world": float(offset),
-                          "unsupported_upper_triangles_excluded_before_cut": excluded, "posterior_display_trim": flank,
-                          "visible_collar_neutral_placeholder_fraction": unsupported,
-                          **check_open_rim(world, body, seam, normal, offset)}
-        sweep = np.sign(arc)*2*np.pi - arc
-        mix = np.linspace(0, 1, max(12, round(abs(sweep)*48)))[1:-1]
-        theta = yaw[-1] + mix*sweep
-        radii = (1-mix)*np.linalg.norm(rim[-1]) + mix*np.linalg.norm(rim[0])
-        rear = np.column_stack((radii*np.sin(theta), -radii*np.cos(theta)))
-        ring = np.vstack((rim, rear))
-        length = np.linalg.norm(np.roll(ring, -1, axis=0)-ring, axis=1)
-        if length.min() > 1e-10 and simple_ring(ring):
-            break
-    else:
-        raise UnsupportedCrown("No single sufficiently wide upper collar above the brows")
-
-    unit = np.r_[0., length.cumsum()[:-1]]/length.sum()
-    theta = 2*np.pi*unit
-    circle = np.column_stack((np.cos(theta), np.sin(theta)))
-    center = (length[:, None]*(ring + np.roll(ring, -1, axis=0))/2).sum(0)/length.sum()
-    uniform = np.arange(512)/512
-    regular = np.column_stack([np.interp(uniform, unit, column, period=1.) for column in ring.T])
-    regular = ndimage.gaussian_filter1d(regular, 15, axis=0, mode="wrap")
-    rounded = np.column_stack([np.interp(unit, uniform, column, period=1.) for column in regular.T])
-    ring_ids = np.r_[seam, np.arange(len(kept), len(kept)+len(rear))]
-    rear_local = np.column_stack((rear[:, 0]+pivot[0], np.full(len(rear), cut), rear[:, 1]+pivot[2]))
-    layers, chart, cap_geo, cap_tex = [kept, rear_local], [circle], [], []
-    n = len(unit)
-    prev, prev_uv = ring_ids, np.arange(n)
-    span = np.ptp(ring[:, 0])
-    rise = np.clip(cut-np.quantile(local[:, 1], .004), .13*span, .33*span)
-    for j in range(1, 25):
-        angle = j*np.pi/50
-        radius = np.cos(angle)
-        contour = ring + min(1., 3*np.sin(angle))*(rounded-ring)
-        xy = center + radius*(contour-center) + pivot[[0, 2]]
-        layers.append(np.column_stack((xy[:, 0], np.full(n, cut-rise*np.sin(angle)), xy[:, 1])))
-        nxt = np.arange(n)+len(kept)+len(rear)+(j-1)*n
-        next_uv = np.arange(n)+j*n
-        for before, after, out in ((prev, nxt, cap_geo), (prev_uv, next_uv, cap_tex)):
-            out.extend((np.column_stack((np.roll(before, -1), before, after)),
-                        np.column_stack((np.roll(before, -1), after, np.roll(after, -1)))))
-        chart.append(radius*circle)
-        prev, prev_uv = nxt, next_uv
-    layers.append(np.array([[center[0]+pivot[0], cut-rise, center[1]+pivot[2]]]))
-    chart.append(np.zeros((1, 2)))
-    capped = np.vstack(layers)
-    for prev_ring, pole, out in ((prev, len(capped)-1, cap_geo), (prev_uv, 25*n, cap_tex)):
-        out.append(np.column_stack((np.roll(prev_ring, -1), prev_ring, np.full(n, pole))))
-    new_faces = np.vstack((body, *cap_geo)).astype(np.int32)
-    _, edges, _, count, winding = edge_counts(new_faces)
-    boundary = edges[count == 1]
-    if np.any(count > 2) or np.any(winding[count == 2] != 0) or (capped[boundary, 1] < cut-1e-8).any():
-        raise UnsupportedCrown("Nonmanifold seam, inconsistent winding, or remaining open top")
-    ring_chart = place_cap_uv(body_uv, body, circle)
-    chart_center = ring_chart[0] - (ring_chart.max(0)-ring_chart.min(0))/np.ptp(circle, axis=0)*circle[0]
-    chart_scale = np.ptp(ring_chart, axis=0)/np.ptp(circle, axis=0)
-    cap_uv = chart_center+np.vstack(chart)*chart_scale
-    new_uv_faces = np.vstack((body, len(body_uv)+np.vstack(cap_tex))).astype(np.int32)
-    result = {"vertices": (capped @ axes-frame[:3, 3]) @ frame[:3, :3], "faces": new_faces,
-              "uv": np.vstack((body_uv, cap_uv)), "uv_faces": new_uv_faces,
-              "crown_face_mask": np.arange(len(new_faces)) >= len(body)}
-    original_boundary = edge_counts(faces)
-    old_edges = original_boundary[1][original_boundary[3] == 1]
-    audit = {"status": "inferred", "method": "display dome on an eye-aligned planar cut; posterior below the cut stays open",
-             "added_triangles": len(new_faces)-len(body), "retained_or_clipped_triangles": len(body),
-             "cut_height": float(cut), "height_above_cut": float(rise), "shared_cut_vertices": len(seam),
-             "open_edges_above_cut_before": int(np.any(local[old_edges, 1] < cut-1e-8, axis=1).sum()),
-             "open_edges_above_cut_after": 0, "simple_cut_circumference": True, "observed_crown": False,
-             "visible_collar_neutral_placeholder_fraction": unsupported, "posterior_display_trim": flank}
-    return result, audit
+        graph = coo_matrix((np.ones(body.size, bool), (body.ravel(), body[:, [1, 2, 0]].ravel())),
+                           shape=(len(kept), len(kept)))
+        if connected_components(graph, directed=False, return_labels=False) != 1:
+            continue
+        world = (kept @ axes-frame[:3, 3]) @ np.linalg.inv(frame[:3, :3]).T
+        normal = axes[1] @ frame[:3, :3]
+        offset = cut - axes[1] @ frame[:3, 3]
+        mesh = {"vertices": world, "faces": body, "uv": body_uv, "top_rim_indices": seam,
+                "crown_face_mask": np.zeros(len(body), bool)}
+        return mesh, {"status": "open_trim", "method": "level cut at the first continuous measured upper rim; no lid",
+                      "added_triangles": 0, "cut_height": float(cut), "first_observed_cut": float(start),
+                      "plane_normal_world": normal.tolist(), "plane_offset_world": float(offset),
+                      "unsupported_upper_triangles_excluded_before_cut": excluded, "posterior_display_trim": flank,
+                      "visible_collar_neutral_placeholder_fraction": unsupported,
+                      **check_open_rim(world, body, seam, normal, offset)}
+    raise UnsupportedCrown("No single sufficiently wide upper collar above the brows")

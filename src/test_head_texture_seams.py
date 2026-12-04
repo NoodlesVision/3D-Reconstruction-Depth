@@ -2,8 +2,6 @@ import unittest
 
 import numpy as np
 
-from photo_metrics import Capture
-from head_photo_appearance import bake_priority, build_lighting, camera_weights
 from head_texture_seams import NEIGHBORS, select_overlap_sources, select_texel_sources
 from harmonize_head_texture import continue_exposure, photo_bands
 
@@ -96,36 +94,6 @@ class TestOverlapSeams(unittest.TestCase):
         self.assertLess(abs(float(remaining[58, 72, 0] - remaining[58, 86, 0])), 1.5)
         self.assertLess(float(np.abs((corrected[patch] - contaminated[patch]).mean(axis=0)).max()), .1)
         np.testing.assert_array_equal(corrected[:6], contaminated[:6])
-
-    def test_withheld_photo_colors_do_not_leak_and_native_detail_and_crown_survive(self):
-        verts = np.array([[-.4,-.4,1.], [-.4,.4,1.], [.4,-.4,1.], [.4,.4,1.]])
-        faces = np.array([[0,1,2], [2,1,3]], np.int32)
-        mesh = verts, faces, np.array([[0.,1.], [0,0], [1,1], [1,0]]), faces
-        crown, wh = np.array([False, True]), np.array([96,96])
-        y, x = np.indices((96,96))
-        pattern = np.repeat((100+18*(x%2))[...,None], 3, axis=2).astype(np.uint8)
-        held = (x//12 + y//12)%4 == 0
-        record = {"intrinsics": np.array([[90.,0,47.5],[0,90.,47.5],[0,0,1]]), "world_to_camera": np.eye(4)}
-        c = Capture(record, pattern+15, pattern, np.dstack((x,y)), np.ones((96,96)), np.full((96,96),30.),
-                    np.ones((96,96),bool), held, {"face": np.ones((96,96),bool)}, (0,0,96,96))
-        masks = np.where(x+y>94, 1, 0)
-        lighting = build_lighting(mesh, crown, wh, {"F": c}, masks)[0]
-        c.photo[held] = 0
-        np.testing.assert_array_equal(lighting, build_lighting(mesh, crown, wh, {"F": c}, masks)[0])
-        self.assertGreater(lighting[25,25,0], 3)
-        self.assertFalse(lighting[x+y>96].any())
-        baked = bake_priority(pattern, lighting, wh, masks)
-        self.assertEqual(int(baked[25,26,0]) - int(baked[25,25,0]), -18)
-        np.testing.assert_array_equal(baked[x+y>96], pattern[x+y>96])
-
-    def test_lighting_is_cardinal_at_each_camera_continuous_between_and_zero_at_back(self):
-        direction = lambda a: np.array([np.sin(np.radians(a)),0.,np.cos(np.radians(a))])
-        centers = np.array([direction(a) for a in (0,38,-38)])
-        np.testing.assert_allclose([camera_weights(c, centers) for c in centers], np.eye(3), atol=1e-12)
-        mid, nearby = [camera_weights(direction(a), centers) for a in (19,19.01)]
-        self.assertAlmostEqual(mid[0], mid[1], places=9)
-        self.assertLess(np.linalg.norm(mid-nearby), .003)
-        np.testing.assert_array_equal(camera_weights(direction(180), centers), 0)
 
 
 if __name__ == "__main__":

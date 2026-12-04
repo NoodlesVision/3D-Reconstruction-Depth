@@ -16,7 +16,8 @@ from scipy.sparse.csgraph import connected_components
 
 from beining_inputs import VIEWS, write_json
 from beining_camera_fit import calibrate
-from complete_head_crown import UnsupportedCrown, complete_crown
+from beining_feature_stereo import apply_surface_fit
+from beining_photo_binding import bind_photos
 from file_hash import digest
 from fuse_head_case9 import reconstruct
 from texture_head_case9 import project, rasterize, read_mask, read_mesh
@@ -48,7 +49,7 @@ def jaw_support(scene, masks, sources):
             "lower_face_mask_coverage": coverage, "head_silhouette_iou": iou}
 
 
-def build(inputs, output, face_mesh=None, inspect_features=False, open_top=False):
+def build(inputs, output, face_mesh=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     if not inputs.name.isascii() or not inputs.name.isdecimal():
@@ -74,9 +75,9 @@ def build(inputs, output, face_mesh=None, inspect_features=False, open_top=False
 
     with TemporaryDirectory(prefix=f".building-{inputs.name}-", dir=output.parent) as tmp:
         work = Path(tmp)
-        depth, alignment = calibrate(inputs, depth, work / "depth", face_mesh, inspect_features=inspect_features)
+        depth, alignment = calibrate(inputs, depth, work / "depth", face_mesh, inspect_features=True)
         visible, base, anchor, final = (work / s for s in ("visible", "base", "anchor", "final"))
-        reconstruct(depth, masks, visible, 150000, .73, 10, record_support=open_top)
+        reconstruct(depth, masks, visible, 150000, .73, 10, record_support=True, refine_crown_edge=True)
         silhouette = None
         if alignment["applied"]:
             raw = jaw_support(visible, masks, sources["views"])
@@ -84,7 +85,7 @@ def build(inputs, output, face_mesh=None, inspect_features=False, open_top=False
             if raw["components"] > 1 and min(raw["lower_face_mask_coverage"].values()) < .85:
                 # Another view can veto a real jaw sample when the face moved relative to the rig.
                 candidate = work / "own_outlines"
-                reconstruct(depth, masks, candidate, 150000, .73, 0, record_support=open_top)
+                reconstruct(depth, masks, candidate, 150000, .73, 0, record_support=True, refine_crown_edge=True)
                 own = jaw_support(candidate, masks, sources["views"])
                 silhouette["own_outlines"] = own
                 if (own["components"] == 1
@@ -97,26 +98,11 @@ def build(inputs, output, face_mesh=None, inspect_features=False, open_top=False
         if silhouette is not None:
             geom["silhouette_validation"] = silhouette
         with np.load(visible / "mesh.npz", allow_pickle=False) as observed:
-            try:
-                if open_top:
-                    raise UnsupportedCrown("Open display: do not infer a crown surface")
-                if max(r["clipped_top_width_fraction"] for r in sources["views"].values()) > .02:
-                    raise UnsupportedCrown("Head outline is cropped by the upper photo boundary")
-                if sources.get("crown_occluded"):
-                    raise UnsupportedCrown("Capture fixture obscures the crown in the original views")
-                mesh, audit = complete_crown(observed, camera, geom)
-                audit["status"] = "inferred"
-            except UnsupportedCrown as exc:
-                mesh = dict(observed)
-                mesh["crown_face_mask"] = np.zeros(len(mesh["faces"]), dtype=bool)
-                audit = {"status": "observed_only", "reason": str(exc), "added_triangles": 0}
-                print(f"{inputs.name}: observed surface only: {exc}", flush=True)
-        if inspect_features:
-            from beining_feature_stereo import apply_surface_fit
-            depth = apply_surface_fit(mesh, camera["views"], sources["views"], photos, depth, work/"photo_depth", alignment)
-        if open_top:
-            from beining_photo_binding import bind_photos
-            depth = bind_photos(mesh, camera["views"], sources["views"], photos, depth, work/"bound_depth", alignment)
+            mesh = dict(observed)
+        mesh["crown_face_mask"] = np.zeros(len(mesh["faces"]), dtype=bool)
+        audit = {"status": "observed_only", "added_triangles": 0}
+        depth = apply_surface_fit(mesh, camera["views"], sources["views"], photos, depth, work/"photo_depth", alignment)
+        depth = bind_photos(mesh, camera["views"], sources["views"], photos, depth, work/"bound_depth", alignment)
         base.mkdir()
         np.savez_compressed(base / "mesh.npz", **mesh)
         geom.update(crown_repair=audit, vertex_count=len(mesh["vertices"]), triangle_count=len(mesh["faces"]),
@@ -129,7 +115,7 @@ def build(inputs, output, face_mesh=None, inspect_features=False, open_top=False
             shutil.copyfile(visible / "camera.json", base / "camera.json")
         stage("texture_head_case9.py", "--mesh", base / "mesh.npz", "--inference", depth,
               "--images", photos, "--masks", masks, "--native-density", "--gutter", "14",
-              "--graphcut-seams", "--seam-leveling", *(("--extend-crown",) if not open_top else ()), "--output", base)
+              "--graphcut-seams", "--seam-leveling", "--output", base)
         stage("anchor_front_head_texture.py", "--base", base, "--observations", profile, "--photos", photos,
               "--inference", depth, "--masks", masks, "--output", anchor)
         for name in ("mesh.npz", "camera.json", "texture_report.json"):
@@ -142,8 +128,8 @@ def build(inputs, output, face_mesh=None, inspect_features=False, open_top=False
             shutil.copyfile(folder / name, final / name)
         shutil.copyfile(depth / "report.json", final / "depth_report.json")
         write_json(final / "alignment_report.json", alignment)
+        shutil.copytree(depth, final / "depth")
         if alignment["applied"]:
-            shutil.copytree(depth, final / "depth")
             provenance = json.loads((final/"depth_report.json").read_text())
             provenance["registration"] = alignment
             write_json(final/"depth_report.json", provenance)
@@ -157,7 +143,5 @@ if __name__ == "__main__":
     p.add_argument("--inputs", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--face-mesh", type=Path, help="Local verified MediaPipe FaceMesh ONNX for difficult registrations")
-    p.add_argument("--inspect-features", action="store_true", help="Also test eye and nose reprojection separately")
-    p.add_argument("--open-top", action="store_true", help="Retain depth-support evidence and do not infer a crown")
     a = p.parse_args()
-    build(a.inputs.resolve(), a.output.absolute(), a.face_mesh, a.inspect_features, a.open_top)
+    build(a.inputs.resolve(), a.output.absolute(), a.face_mesh)

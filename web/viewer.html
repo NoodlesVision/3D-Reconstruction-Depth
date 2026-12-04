@@ -78,7 +78,6 @@
             <button type="button" data-view="T" aria-pressed="false" disabled>俯视</button>
             <button type="button" class="view-reset" disabled>重置到正面</button>
           </div>
-          <button data-marked-review type="button" class="reference-toggle" data-view="Q" aria-pressed="false" disabled>查看圈出的脸颊</button>
           <div class="extra-view" aria-label="投影方式">
             <button type="button" id="photo-mode" aria-pressed="true" disabled>原照机位</button>
             <button type="button" id="orbit-mode" aria-pressed="false" disabled>自由观察</button>
@@ -88,10 +87,6 @@
         </section>
         <section>
           <h2>表面</h2>
-          <div id="light-panel" hidden>
-            <label><input id="capture-light" type="checkbox" checked> 原照光色（随观察方向）</label>
-            <p class="stats">取消勾选即为原版 V5。<a id="photo-comparison">原照对照与下载</a></p>
-          </div>
           <div class="buttons" aria-label="表面样式">
             <button type="button" data-mode="texture" aria-pressed="true" disabled>纹理</button>
             <button type="button" data-mode="clay" aria-pressed="false" disabled>灰模</button>
@@ -102,9 +97,8 @@
           <p class="stats" id="statistics">头部网格</p>
           <p class="stats" id="texture-size" hidden></p>
           <ul class="files">
-            <li data-marked-review><a href="./seam_comparison.png" target="_blank" rel="noopener">截图角度：V4 / V5 / 原照投影</a></li>
             <li><a href="./capture_comparison.png" target="_blank" rel="noopener">正、左、右三个机位全图</a></li>
-            <li><a href="./seam_comparison.json">查看同机位接缝测量</a></li>
+            <li><a href="./quality.json">查看本组覆盖率和原照误差</a></li>
           </ul>
         </section>
       </aside>
@@ -134,11 +128,10 @@
     const camera = new THREE.PerspectiveCamera(33, 1, 0.01, 100);
     const exactCamera = new THREE.PerspectiveCamera();
     exactCamera.matrixAutoUpdate = false;
-    const hasReview = Boolean(document.querySelector('[data-view="Q"]'));
-    const withLighting = hasReview && new URLSearchParams(location.search).has('lighting');
-    const lightBox = document.querySelector('#capture-light');
-    let lighting, controls, renderer, head, framingRadius, selectedView = 'F';
+    let controls, renderer, head, framingRadius, selectedView = 'F';
     let preferredMode = 'photo', comparing = false, capturing = false;
+    let orbitCalibration = null;
+    const centeredOrbit = document.documentElement.hasAttribute('data-centered-orbit');
     const referenceViews = new Map();
     const previewMaterials = new Map();
 
@@ -154,7 +147,7 @@
       return new THREE.Matrix4().set(...pose[0], ...pose[1], ...pose[2], 0, 0, 0, 1);
     }
 
-    function getPoses(cameras, review) {
+    function getPoses(cameras) {
       const views = cameras?.views ?? cameras ?? {};
       const poses = new Map();
       for (const view of ['F', 'L', 'R']) {
@@ -162,10 +155,6 @@
         const pose = cameraTransform(record?.world_to_camera ?? record?.w2c ?? record);
         if (pose) poses.set(view, { pose, record });
       }
-      if (!review) return poses;
-      const pose = cameraTransform(review.world_to_camera);
-      if (!pose) throw new Error('标记处的复查机位无效。');
-      poses.set('Q', { pose, record: { intrinsics: review.intrinsics, frame_size_wh: [review.width, review.height] } });
       return poses;
     }
 
@@ -187,7 +176,6 @@
     }
 
     function render() {
-      lighting?.update(camera, capturing, selectedView, referenceViews, lightBox.checked, canvas);
       renderer.render(scene, capturing ? exactCamera : camera);
     }
 
@@ -205,8 +193,8 @@
         width: `${layout.width}px`, height: `${layout.height}px` });
     }
 
-    function applyPhotoView(reference) {
-      const { intrinsics, crop, world, rawDistance, rawRadius } = reference;
+    function applyCalibratedProjection(viewCamera, reference) {
+      const { intrinsics, crop } = reference;
       const w = stage.clientWidth, h = stage.clientHeight;
       const [cropX, cropY, cropWidth, cropHeight] = crop;
       const scale = Math.min(w / cropWidth, h / cropHeight);
@@ -214,21 +202,25 @@
       const x = (w - width) / 2, y = (h - height) / 2;
       const cx = x + scale * (intrinsics[6] - cropX + .5);
       const cy = y + scale * (intrinsics[7] - cropY + .5);
-      const near = Math.max(.0001, rawDistance - rawRadius * 2.5);
-      const far = rawDistance + rawRadius * 12;
-      exactCamera.near = near;
-      exactCamera.far = far;
-      exactCamera.matrix.copy(world);
-      exactCamera.matrixWorldNeedsUpdate = true;
-      exactCamera.updateMatrixWorld(true);
-      exactCamera.projectionMatrix.set(
+      const { near, far } = viewCamera;
+      viewCamera.projectionMatrix.set(
         2 * scale * intrinsics[0] / w, -2 * scale * intrinsics[3] / w, 1 - 2 * cx / w, 0,
         -2 * scale * intrinsics[1] / h, 2 * scale * intrinsics[4] / h, 2 * cy / h - 1, 0,
         0, 0, -(far + near) / (far - near), -2 * far * near / (far - near),
         0, 0, -1, 0
       );
-      exactCamera.projectionMatrixInverse.copy(exactCamera.projectionMatrix).invert();
-      updateReference(reference, { x, y, width, height });
+      viewCamera.projectionMatrixInverse.copy(viewCamera.projectionMatrix).invert();
+      return { x, y, width, height };
+    }
+
+    function applyPhotoView(reference) {
+      const { world, rawDistance, rawRadius } = reference;
+      exactCamera.near = Math.max(.0001, rawDistance - rawRadius * 2.5);
+      exactCamera.far = rawDistance + rawRadius * 12;
+      exactCamera.matrix.copy(world);
+      exactCamera.matrixWorldNeedsUpdate = true;
+      exactCamera.updateMatrixWorld(true);
+      updateReference(reference, applyCalibratedProjection(exactCamera, reference));
     }
 
     function parseMtl(text) {
@@ -286,7 +278,7 @@
       const gutter = 32;
       const span = Math.min(4096, limit) - 2 * gutter;
       const tileCount = Math.ceil(width / span) * Math.ceil(height / span);
-      if (span <= 0 || tileCount + Number(withLighting) > renderer.capabilities.maxTextures || typeof createImageBitmap !== 'function') {
+      if (span <= 0 || tileCount > renderer.capabilities.maxTextures || typeof createImageBitmap !== 'function') {
         throw new Error(`此设备的单纹理上限为 ${limit} 像素，原尺寸图集为 ${width} × ${height}。可下载模型 ZIP 后查看。`);
       }
       const tiles = [];
@@ -360,7 +352,8 @@
     function setView(view) {
       const reference = referenceViews.get(view);
       selectedView = view;
-      capturing = view !== 'Q' && preferredMode === 'photo' && Boolean(reference?.photo);
+      orbitCalibration = centeredOrbit ? null : reference?.photo ?? null;
+      capturing = preferredMode === 'photo' && Boolean(reference?.photo);
       controls.enabled = !capturing;
       if (reference) {
         camera.position.copy(reference.position);
@@ -379,25 +372,20 @@
         camera.up.copy(up);
       }
       const distance = camera.position.length();
-      const fittedFov = 2 * Math.atan2(framingRadius * 1.12, distance * Math.min(1, camera.aspect));
-      camera.fov = math.clamp(math.radToDeg(fittedFov), 12, 80);
       camera.near = Math.max(.005, distance / 500);
       camera.far = distance + framingRadius * 40;
       controls.target.copy(controlsOrigin);
-      camera.clearViewOffset();
-      if (view === 'Q') {
-        const { world, intrinsics, crop } = reference.photo;
-        const w = stage.clientWidth, h = stage.clientHeight;
-        const scale = Math.min(w / crop[2], h / crop[3]);
-        camera.fov = math.radToDeg(2 * Math.atan(h / (2 * scale * intrinsics[4])));
-        // Keep the screenshot's off-center lens and optical axis even when dragging.
-        camera.setViewOffset(w, h, scale * (crop[2] / 2 - intrinsics[6] - .5),
-          scale * (crop[3] / 2 - intrinsics[7] - .5), w, h);
-        const axis = new THREE.Vector3(0, 0, -1).transformDirection(world);
+      if (orbitCalibration) {
+        // Place the orbit pivot on the lens axis, at the depth of the head center.
+        const axis = new THREE.Vector3(0, 0, -1).transformDirection(orbitCalibration.world);
         const depth = controlsOrigin.clone().sub(camera.position).dot(axis);
-        controls.target.copy(camera.position).addScaledVector(axis, depth);
+        controls.target.copy(camera.position).addScaledVector(axis, Math.max(depth, framingRadius * .24));
+        applyCalibratedProjection(camera, orbitCalibration);
+      } else {
+        const fittedFov = 2 * Math.atan2(framingRadius * 1.12, distance * Math.min(1, camera.aspect));
+        camera.fov = math.clamp(math.radToDeg(fittedFov), 12, 80);
+        camera.updateProjectionMatrix();
       }
-      camera.updateProjectionMatrix();
       controls.minDistance = framingRadius * .24;
       controls.maxDistance = Math.max(framingRadius * 15, distance * 4);
       controls.update();
@@ -406,6 +394,7 @@
       for (const button of viewButtons) button.setAttribute('aria-pressed', String(button.dataset.view === view));
       canvas.dataset.view = view;
       canvas.dataset.projection = capturing ? 'capture' : 'orbit';
+      canvas.dataset.orbitLens = orbitCalibration ? 'calibrated' : 'centered-perspective';
       if (capturing) applyPhotoView(reference.photo);
       else updateReference(null);
       render();
@@ -439,7 +428,6 @@
         }
         referenceViews.set(view, { position, up: cameraUp, photo });
       }
-      if (hasReview && !referenceViews.get('Q')?.photo) throw new Error('无法还原标记处的复查角度。');
       canvas.dataset.cameraSource = ['F', 'L', 'R'].every(view => referenceViews.has(view)) ? 'reference' : 'orbit';
 
       const side = document.documentElement.hasAttribute('data-open-top') ? THREE.FrontSide : THREE.DoubleSide;
@@ -458,7 +446,6 @@
             const surface = new THREE.MeshBasicMaterial({ map, color, side, toneMapped: false, alphaTest: .1 });
             if (map) {
               applyTiledAtlas(surface, atlas);
-              lighting?.bind(surface);
             }
             previewMaterials.set(name, { texture: surface, clay, wire });
           }
@@ -478,9 +465,13 @@
       if (!width || !height) return;
       renderer.setSize(width, height, false);
       camera.aspect = width / height;
-      camera.updateProjectionMatrix();
-      if (head && selectedView) setView(selectedView);
-      else render();
+      if (head && selectedView) {
+        setView(selectedView);
+      } else {
+        if (orbitCalibration) applyCalibratedProjection(camera, orbitCalibration);
+        else camera.updateProjectionMatrix();
+        render();
+      }
     }
 
     async function start() {
@@ -510,19 +501,12 @@
       scene.add(light);
       new ResizeObserver(resize).observe(stage);
       resize();
-      const [obj, mtl, atlas, cameras, references, review, fields] = await Promise.all([
+      const [obj, mtl, atlas, cameras, references] = await Promise.all([
         read('./head.obj', 'text'), read('./head.mtl', 'text'),
         loadPhotoAtlas(),
-        read('./camera.json', 'json'), read('./reference.json', 'json'), hasReview ? read('./review_camera.json', 'json') : null,
-        withLighting ? import('../photo_lighting/photo_appearance.js').then(m => m.loadPhotoAppearance()) : null
+        read('./camera.json', 'json'), read('./reference.json', 'json')
       ]);
-      lighting = fields;
-      if (lighting) {
-        document.querySelector('#photo-comparison').href = '../photo_lighting/viewer.html';
-        document.querySelector('#light-panel').hidden = false;
-        lightBox.onchange = render;
-      }
-      setupModel(obj, parseMtl(mtl), atlas, getPoses(cameras, review), references);
+      setupModel(obj, parseMtl(mtl), atlas, getPoses(cameras), references);
       for (const button of viewButtons) {
         button.disabled = false;
         button.addEventListener('click', () => setView(button.dataset.view));
@@ -535,7 +519,7 @@
       orbitMode.disabled = false;
       photoMode.addEventListener('click', () => {
         preferredMode = 'photo';
-        setView(selectedView !== 'Q' && referenceViews.get(selectedView)?.photo ? selectedView : 'F');
+        setView(referenceViews.get(selectedView)?.photo ? selectedView : 'F');
       });
       orbitMode.addEventListener('click', () => {
         preferredMode = 'orbit';
@@ -551,7 +535,7 @@
         preferredMode = 'photo';
         setView('F');
       });
-      setView(hasReview && location.hash === '#cheek' ? 'Q' : 'F');
+      setView('F');
       showSurface('texture');
       status.hidden = true;
       canvas.dataset.ready = 'true';

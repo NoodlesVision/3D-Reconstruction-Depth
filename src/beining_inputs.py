@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from file_hash import digest
+from head_depth_boundary import upper_head_envelope
 
 
 VIEWS = ("F", "L", "R")
@@ -21,9 +22,9 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def eligible(root, skip_one=False):
+def eligible(root):
     return sorted((p for p in root.iterdir() if p.name.isascii() and p.name.isdecimal()
-                   and not (skip_one and p.name == "1") and not p.is_symlink() and p.is_dir()), key=lambda p: int(p.name))
+                   and not p.is_symlink() and p.is_dir()), key=lambda p: int(p.name))
 
 
 def triplet(case):
@@ -31,6 +32,8 @@ def triplet(case):
         raise ValueError(f"Not an eligible test set: {case.name}")
     if (case / "F_img_cross.jpg").is_file():
         paths = [case / f"{v}_img_cross.jpg" for v in VIEWS]
+    elif all((case / f"cross-{v.lower()}.jpg").is_file() for v in VIEWS):
+        paths = [case / f"cross-{v.lower()}.jpg" for v in VIEWS]
     elif (case / "Plv").is_dir():
         paths = [case / "Plv" / (name + ".png") for name in ("middle", "left", "right")]
     elif case.name == "7" and (case / "cross03.jpg").is_file():
@@ -70,8 +73,7 @@ def semantic_labels(parser, image512):
     return parser.forward("output")[0].argmax(0)
 
 
-def save_face_mask(dest, view, labels, photograph_hash):
-    facial = (labels >= 1) & (labels <= 13) & (labels != 9)
+def save_face_mask(dest, view, facial, photograph_hash):
     path = dest/f"face_mask_{view}.png"
     Image.fromarray(facial.astype(np.uint8)*255).save(path)
     return {"photo_sha256": photograph_hash, "mask_sha256": digest(path)}
@@ -107,7 +109,7 @@ def prepare_case(case, dest, parser, detector, review=None):
         chin = points[8, 1]
         head[int(min(512, chin + .065 * np.ptp(points[:, 1]))):] = False
         fingerprint = digest(path)
-        semantic[view] = save_face_mask(dest, view, labels, fingerprint)
+        semantic[view] = save_face_mask(dest, view, facial, fingerprint)
         if review:
             checked = review["views"][view]
             if fingerprint != checked["sha256"]:
@@ -119,7 +121,10 @@ def prepare_case(case, dest, parser, detector, review=None):
             bounds = (bounds + .5) * 512 / [260, 330] - .5
             keep = cv2.fillPoly(np.zeros_like(head, dtype=np.uint8), [np.rint(bounds * 16).astype(np.int32)], 1, shift=4)
             head &= keep.astype(bool)
+            roi.setdefault("capture_limits", {})[view] = bounds.tolist()
         mask, poly = head_component(head, points)
+        depth_poly = upper_head_envelope(poly, mask.shape)
+        roi.setdefault("depth_polygons", {})[view] = depth_poly.tolist()
         _, face = head_component(facial, points)
         Image.fromarray(mask * 255).save(dest / f"mask_{view}.png")
         hair_path = dest / f"hair_{view}.png"
@@ -142,7 +147,7 @@ def prepare_case(case, dest, parser, detector, review=None):
                        "face_polygon": ((face + .5) * wh / 512 - .5).tolist(), "strand_band": []}
             write_json(dest / "front_profile.json", {"views": {"F": profile}})
         draw = ImageDraw.Draw(image)
-        line = (poly + .5) * image.size / 512 - .5
+        line = (depth_poly + .5) * image.size / 512 - .5
         line = [tuple(x) for x in line.tolist()]
         draw.line(line + line[:1], fill="#49ffad", width=3)
         image.thumbnail((223, 273), Image.Resampling.LANCZOS)
@@ -165,11 +170,16 @@ if __name__ == "__main__":
     for arg in ("source", "work", "parser"):
         p.add_argument("--"+arg, required=True, type=Path)
     p.add_argument("--outline-review", type=Path, help="Optional hash-bound limits excluding capture fixtures")
-    p.add_argument("--skip-one", action="store_true", help="Reproduce the previous batch scope without set 1")
+    p.add_argument("--case", action="append", help="Select a numeric case ID; repeat for several cases")
     args = p.parse_args()
     if digest(args.parser) != PARSER_SHA:
         p.error("Expected the pinned yakhyo ResNet-18 face parser")
-    cases = eligible(args.source, args.skip_one)
+    cases = eligible(args.source)
+    if args.case:
+        selected = set(args.case)
+        cases = [case for case in cases if case.name in selected]
+        if {case.name for case in cases} != selected:
+            p.error("At least one requested case does not exist or is excluded")
     if not cases or args.work.resolve().is_relative_to(args.source.resolve()):
         p.error("Expected nonexcluded inputs and a new work directory outside the source tree")
     args.work.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -181,4 +191,4 @@ if __name__ == "__main__":
     for case in cases:
         print(f"Preparing {case.name}", flush=True)
         prepare_case(case, args.work / case.name, parser, detector, reviews.get(case.name))
-    write_json(args.work / "batch.json", {"sets": [p.name for p in cases], "excluded": ["1"] if args.skip_one else []})
+    write_json(args.work / "batch.json", {"sets": [p.name for p in cases], "excluded": []})

@@ -3,7 +3,6 @@
 
 import argparse
 from dataclasses import dataclass
-import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,10 +10,11 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import cv2
 import numpy as np
-from numba import njit
 from PIL import Image
 
+from file_hash import digest
 from head_texture_seams import apply_seam_leveling, control_size, select_overlap_sources, select_texel_sources
+from reconstruction_kernels import primary_normals, rasterize, sample_rgb, smoothstep
 
 VIEWS = ("F", "L", "R")
 DEFAULT_GUTTER = 10
@@ -58,52 +58,6 @@ def read_mesh(path):
     ):
         raise ValueError("Native OBJ UVs and their triangle indices must lie in bounds")
     return vertices, faces.astype(np.int32), uv, uv_faces.astype(np.int32)
-
-
-@njit
-def rasterize(xy, faces, width, height, camera_z):
-    """Rasterize atlas barycentrics or camera depth with reciprocal-Z interpolation."""
-    ids = np.full((height, width), -1, np.int32)
-    a_field = np.zeros((height, width), np.float32)
-    b_field = np.zeros((height, width), np.float32)
-    depth = np.full((height, width), np.inf, np.float32)
-    camera_pass = len(camera_z) != 0
-    overlap = 0
-    for triangle in range(len(faces)):
-        i, j, k = faces[triangle]
-        x0, y0 = xy[i]
-        x1, y1 = xy[j]
-        x2, y2 = xy[k]
-        if camera_pass and min(camera_z[i], camera_z[j], camera_z[k]) <= 1e-5:
-            continue
-        d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
-        if abs(d) < 1e-8:
-            continue
-        lo_x = max(0, int(np.ceil(min(x0, x1, x2))))
-        hi_x = min(width - 1, int(np.floor(max(x0, x1, x2))))
-        lo_y = max(0, int(np.ceil(min(y0, y1, y2))))
-        hi_y = min(height - 1, int(np.floor(max(y0, y1, y2))))
-        for y in range(lo_y, hi_y + 1):
-            for x in range(lo_x, hi_x + 1):
-                u = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / d
-                v = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / d
-                w = 1 - u - v
-                if min(u, v, w) < -1e-6:
-                    continue
-                if camera_pass:
-                    z = 1 / (u / camera_z[i] + v / camera_z[j] + w / camera_z[k])
-                    if z < depth[y, x]:
-                        depth[y, x] = z
-                        ids[y, x] = triangle
-                        a_field[y, x] = u * z / camera_z[i]
-                        b_field[y, x] = v * z / camera_z[j]
-                elif ids[y, x] < 0:
-                    ids[y, x] = triangle
-                    a_field[y, x] = u
-                    b_field[y, x] = v
-                elif min(u, v, w, a_field[y, x], b_field[y, x], 1 - a_field[y, x] - b_field[y, x]) > .001:
-                    overlap += 1
-    return ids, a_field, b_field, depth, overlap
 
 
 def read_mask(path):
@@ -177,7 +131,7 @@ def load_camera(view, inference, images, polygons, vertices, faces, native_lowpa
         low_photo = cv2.resize(photo, low_size, interpolation=cv2.INTER_AREA)
         low_photo = cv2.GaussianBlur(low_photo, (0, 0), 1.8)
     audit = {
-        "photo_sha256": hashlib.sha256(photo_path.read_bytes()).hexdigest(),
+        "photo_sha256": digest(photo_path),
         "photo": photo_path.name,
         "photo_wh": [native_width, native_height],
         "prediction_wh": [depth.shape[1], depth.shape[0]],
@@ -185,40 +139,6 @@ def load_camera(view, inference, images, polygons, vertices, faces, native_lowpa
     }
     return Camera(photo, low_photo, depth, confidence, mask_distance, intrinsics,
                   extrinsics, np.linalg.inv(native_to_frame), mesh_z, mesh_faces, mesh_a, mesh_b), audit
-
-
-def primary_normals(vertices, faces):
-    triangle = vertices[faces]
-    normal = np.cross(triangle[:, 1] - triangle[:, 0], triangle[:, 2] - triangle[:, 0])
-    result = np.zeros_like(vertices)
-    for corner in range(3):
-        np.add.at(result, faces[:, corner], normal)
-    result /= np.maximum(np.linalg.norm(result, axis=1, keepdims=True), 1e-8)
-    return result
-
-
-@njit
-def sample_rgb(photo, xy):
-    """Evaluate each uncompressed source photo at floating-point image positions."""
-    result = np.empty((len(xy), 3), np.float32)
-    height, width = photo.shape[:2]
-    for n in range(len(xy)):
-        x = min(max(xy[n, 0], 0.), width - 1.)
-        y = min(max(xy[n, 1], 0.), height - 1.)
-        left, top = int(x), int(y)
-        right, bottom = min(left + 1, width - 1), min(top + 1, height - 1)
-        dx, dy = x - left, y - top
-        for channel in range(3):
-            result[n, channel] = (
-                (1 - dy) * ((1 - dx) * photo[top, left, channel] + dx * photo[top, right, channel])
-                + dy * ((1 - dx) * photo[bottom, left, channel] + dx * photo[bottom, right, channel])
-            )
-    return result
-
-
-def smoothstep(value, start, stop):
-    t = np.clip((value - start) / (stop - start), 0, 1)
-    return t * t * (3 - 2 * t)
 
 
 def sample_camera(camera, points, normals, front, strict_depth, relaxed_depth):
@@ -319,92 +239,7 @@ def control_observations(size, uv, uv_faces, vertices, faces, normals, cameras, 
     return observations, scores
 
 
-def extend_crown_color(color, source, covered, small_gaps):
-    """Extend dark crown color only across gaps bracketed by photo texels."""
-    height, width = source.shape
-    top = max(1, round(.20 * height))
-    radius = max(2, round(.036 * width))
-    rgb = color[:top]
-    labels = source[:top]
-    donor = (labels >= 0) & (labels < len(VIEWS)) & (rgb.max(axis=2) <= 82)
-    if not donor.any():
-        return 0
-    x = np.arange(width, dtype=np.int32)[None, :]
-    left = np.maximum.accumulate(np.where(donor, x, -width), axis=1)
-    right = np.minimum.accumulate(np.where(donor, x, 2 * width)[:, ::-1], axis=1)[:, ::-1]
-    bracketed = (x - left <= 2 * radius) & (right - x <= 2 * radius)
-    distance, nearest = cv2.distanceTransformWithLabels(
-        (~donor).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
-    )
-    grown = covered[:top] & (labels < 0) & ~small_gaps[:top] & bracketed & (distance <= radius)
-    lut = np.zeros((int(nearest.max()) + 1, 3), dtype=np.uint8)
-    lut[nearest[donor]] = rgb[donor]
-    rgb[grown] = lut[nearest[grown]]
-    labels[grown] = 3
-    return int(grown.sum())
-
-
-def color_inferred_cap(color, source, ids, a, b, vertices, faces, uv, uv_faces, cap):
-    """Continue observed hair onto the cap and nearby unobserved rim texels."""
-    from scipy.spatial import cKDTree
-
-    height, width = source.shape
-    original_vertices = faces[~cap].ravel()
-    original_uv = uv[uv_faces[~cap].ravel()]
-    x = np.clip((original_uv[:, 0] * width).astype(np.int32), 0, width - 1)
-    y = np.clip(((1 - original_uv[:, 1]) * height).astype(np.int32), 0, height - 1)
-    rgb = color[y, x]
-    hair = (source[y, x] >= 0) & (source[y, x] < len(VIEWS)) & (rgb.max(axis=1) <= 90)
-    if not hair.any():
-        return 0, 0
-    donors, unique = np.unique(original_vertices[hair], return_index=True)
-    donor_rgb = rgb[hair][unique].astype(np.float32)
-    cap_vertices = np.unique(faces[cap])
-    shared = np.intersect1d(original_vertices, cap_vertices)
-    rim_distance = np.full(len(vertices), np.inf, dtype=np.float32)
-    rim = np.zeros(len(faces), dtype=bool)
-    radius = np.ptp(vertices[:, 1]) * .043
-    if len(shared):
-        rim_distance = cKDTree(vertices[shared]).query(vertices)[0].astype(np.float32)
-        rim = ~cap & (rim_distance[faces].min(axis=1) <= radius)
-    affected = np.unique(faces[cap | rim])
-    distance, near = cKDTree(vertices[donors]).query(vertices[affected], k=min(12, len(donors)))
-    distance, near = distance.reshape(len(affected), -1), near.reshape(len(affected), -1)
-    weight = 1 / (distance + .0015)**2
-    inferred = np.sum(donor_rgb[near] * weight[..., None], axis=1) / weight.sum(axis=1, keepdims=True)
-    _, cap_ids, seed_ids = np.intersect1d(affected, donors, return_indices=True)
-    inferred[cap_ids] = donor_rgb[seed_ids]
-    by_vertex = np.zeros((len(vertices), 3), dtype=np.float32)
-    by_vertex[affected] = inferred
-    donor_distance = np.full(len(vertices), np.inf, dtype=np.float32)
-    donor_distance[affected] = distance[:, 0]
-    cap_count = rim_count = 0
-    for top in range(0, height, 128):
-        block = np.s_[top:min(top + 128, height)]
-        local = ids[block]
-        target = (local >= 0) & (cap | rim)[np.maximum(local, 0)] & (source[block] < 0)
-        if not target.any():
-            continue
-        weights = np.column_stack((a[block][target], b[block][target], 1 - a[block][target] - b[block][target]))
-        chosen_faces = local[target]
-        corners = faces[chosen_faces]
-        cap_samples = cap[chosen_faces]
-        # The separate crown chart is entirely inferred where unsupported.
-        # On the original chart touch only a physical strip along the join.
-        inside_rim = np.sum(weights * rim_distance[corners], axis=1) <= radius
-        near_hair = np.sum(weights * donor_distance[corners], axis=1) <= radius * 1.7
-        keep = cap_samples | (inside_rim & near_hair)
-        rows, cols = np.nonzero(target)
-        rows, cols = rows[keep], cols[keep]
-        rgb = np.einsum("ij,ijk->ik", weights[keep], by_vertex[corners[keep]])
-        color[block][rows, cols] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
-        source[block][rows, cols] = np.where(cap_samples[keep], 4, 5)
-        cap_count += int(np.count_nonzero(cap_samples[keep]))
-        rim_count += int(np.count_nonzero(~cap_samples[keep]))
-    return cap_count, rim_count
-
-
-def extend_rgb(color, source, covered, gutter, gap_radius, extend_crown):
+def extend_rgb(color, source, covered, gutter, gap_radius):
     """Pad UV islands and close only tiny gaps between photographic texels."""
     supported = source >= 0
     if supported.any():
@@ -418,7 +253,6 @@ def extend_rgb(color, source, covered, gutter, gap_radius, extend_crown):
         del distance, labels, lookup
     else:
         small_gaps = np.zeros_like(covered)
-    crown = extend_crown_color(color, source, covered, small_gaps) if extend_crown else 0
     distance, labels = cv2.distanceTransformWithLabels(
         (~covered).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
     )
@@ -426,7 +260,7 @@ def extend_rgb(color, source, covered, gutter, gap_radius, extend_crown):
     lookup = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
     lookup[labels[covered]] = color[covered]
     color[margin] = lookup[labels[margin]]
-    return int(small_gaps.sum()), int(margin.sum()), crown
+    return int(small_gaps.sum()), int(margin.sum())
 
 
 def write_obj(out, vertices, faces, uv, uv_faces, normals):
@@ -481,10 +315,6 @@ def visible_audit(camera, uv, uv_faces, sources):
 
 def bake(args, out):
     vertices, faces, uv, uv_faces = read_mesh(args.mesh)
-    with np.load(args.mesh, allow_pickle=False) as model:
-        cap = model["crown_face_mask"] if "crown_face_mask" in model else None
-    if cap is not None and (cap.shape != (len(faces),) or cap.dtype != bool):
-        raise ValueError("The inferred crown mask must have a Boolean flag per triangle")
     if uv is None:
         raise ValueError("V5 requires the angular UV chart from the radial fusion stage")
     geometry = vertices.astype(np.float32)
@@ -567,14 +397,9 @@ def bake(args, out):
     if args.seam_leveling:
         leveling = apply_seam_leveling(color, source, observations, np.moveaxis(scores > 0, -1, 0))
         print(json.dumps({"seam_leveling": leveling}), flush=True)
-    cap_texels = rim_texels = 0
-    if cap is not None and cap.any():
-        cap_texels, rim_texels = color_inferred_cap(
-            color, source, ids, bary_a, bary_b, vertices, faces, uv, uv_faces, cap,
-        )
     del ids, bary_a, bary_b, cameras, loaded
     gap_radius = min(args.gutter, max(1, round(max(width, height) / 512)))
-    filled_gaps, padding, crown_texels = extend_rgb(color, source, covered, args.gutter, gap_radius, args.extend_crown)
+    filled_gaps, padding = extend_rgb(color, source, covered, args.gutter, gap_radius)
     write_scene(out, vertices, faces, uv, uv_faces, normals, color, source)
     for index, view in enumerate(VIEWS):
         view_audit[view]["owner_texels"] = int((source == index).sum())
@@ -598,11 +423,8 @@ def bake(args, out):
         "photographic_projection_fraction": support_count / int(covered.sum()),
         "small_gap_padding_texels": filled_gaps,
         "small_gap_radius_texels": gap_radius,
-        "crown_color_extension_texels": crown_texels,
-        "inferred_cap_color_texels": cap_texels,
-        "inferred_cap_rim_color_texels": rim_texels,
         "unobserved_texels_after_padding": (
-            int(covered.sum()) - support_count - filled_gaps - crown_texels - cap_texels - rim_texels
+            int(covered.sum()) - support_count - filled_gaps
         ),
         "atlas_gutter_texels": padding,
         "atlas_interior_overlap_samples": overlap,
@@ -613,8 +435,6 @@ def bake(args, out):
         "seam_leveling": leveling,
         "source_preview_rgb": {
             "F": [75, 151, 225], "L": [224, 135, 64], "R": [77, 180, 117],
-            "crown_extension": [193, 118, 204], "inferred_crown_surface": [210, 145, 211],
-            "inferred_crown_rim": [173, 123, 189],
             "unobserved": list(UNOBSERVED),
         },
         "views": view_audit,
@@ -635,7 +455,6 @@ def main():
     parser.add_argument("--gutter", type=int, default=DEFAULT_GUTTER)
     parser.add_argument("--strict-depth", type=float, default=.040)
     parser.add_argument("--relaxed-depth", type=float, default=.105)
-    parser.add_argument("--extend-crown", action="store_true", help="Extend nearby dark photo colors across bracketed native UV crown gaps")
     parser.add_argument("--graphcut-seams", action="store_true", help="Choose photo seams inside similarly supported UV overlap")
     parser.add_argument("--seam-leveling", action="store_true", help="Apply a bounded gradient correction along co-observed source seams")
     args = parser.parse_args()

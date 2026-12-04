@@ -3,29 +3,35 @@ import unittest
 import cv2
 import numpy as np
 
-from beining_display import display_geometry
 from beining_display_crown import check_open_rim, display_crown
+from beining_forehead import approve_forehead, forehead_weight
 from beining_overlap import matches
 
 
 class TestMeasuredSurface(unittest.TestCase):
-    def test_original_crown_keeps_the_ragged_photographic_mesh(self):
-        mesh = {
-            "vertices": np.array([[0, -1, 0], [1, -.6, 0], [2, -.8, 0], [1, 0, 0]]),
-            "faces": np.array([[0, 1, 3], [1, 2, 3]]),
-            "uv": np.array([[0, 1], [.5, .6], [1, .8], [.5, 0]]),
-            "crown_face_mask": np.zeros(2, bool),
-            "depth_supported": np.array([True, True, True, False]),
-        }
-        snapshot = {k: v.copy() for k, v in mesh.items()}
-        actual, audit = display_geometry(mesh, None, {}, {}, {}, None, None, trim_top=False)
-        self.assertEqual(audit, {"status": "original_edge", "added_triangles": 0})
-        self.assertEqual(actual.keys(), snapshot.keys())
-        for key in snapshot:
-            np.testing.assert_array_equal(actual[key], snapshot[key])
-        mesh["crown_face_mask"][0] = True
-        with self.assertRaisesRegex(ValueError, "requires a photographic base"):
-            display_geometry(mesh, None, {}, {}, {}, None, None, trim_top=False)
+    def test_forehead_region_tracks_eye_axis_and_does_not_cross_sides_or_include_eyes(self):
+        landmarks = np.zeros((68, 2))
+        landmarks[36:42] = [50, 80]
+        landmarks[42:48] = [150, 80]
+        points = np.array([[170, 20], [30, 20], [170, 78], [100, 25]])
+        weights = forehead_weight(points, landmarks, 1)
+        self.assertGreater(weights[0], .9)
+        np.testing.assert_array_equal(weights[1:], 0)
+        np.testing.assert_allclose(forehead_weight(points @ [[0, 1], [-1, 0]] + 200,
+                                                 landmarks @ [[0, 1], [-1, 0]] + 200, 1), weights)
+
+    def test_forehead_gate_rejects_a_better_side_fit_that_harms_another_view(self):
+        lateral = {"band_residual": [8, 3], "rgb_mae": [14, 8], "detail_correlation": [.55, .8]}
+        front = {"band_residual": [5, 5.2], "rgb_mae": [7, 7.3], "detail_correlation": [.8, .79]}
+        seam = {"pixel_pairs": 119, "gradient_error_p90": [6.8, 6.]}
+        self.assertTrue(approve_forehead({"L": lateral, "F": front}, "L", lateral, seam))
+        bad_front = dict(front, band_residual=[5, 8])
+        self.assertFalse(approve_forehead({"L": lateral, "F": bad_front}, "L", lateral, seam))
+        no_gain = dict(lateral, band_residual=[8, 8])
+        self.assertFalse(approve_forehead({"L": lateral, "F": front}, "L", no_gain, seam))
+        self.assertFalse(approve_forehead({"L": lateral}, "L", lateral, seam))
+        worse_seam = dict(seam, gradient_error_p90=[6., 6.8])
+        self.assertFalse(approve_forehead({"L": lateral, "F": front}, "L", lateral, worse_seam))
 
     def test_lowest_missing_strip_sets_one_planar_open_rim(self):
         angles = np.deg2rad(np.arange(-114, 115, 3))
@@ -41,7 +47,7 @@ class TestMeasuredSurface(unittest.TestCase):
         lm = np.zeros((68,3))
         lm[42:48,0] = .5
         mesh, audit = display_crown(dict(vertices=v,faces=f,uv=uv),{"world_to_camera":np.eye(4)},
-                                    [0,0,0],lm,np.ones(len(v),bool),open_top=True)
+                                    [0,0,0],lm,np.ones(len(v),bool))
         self.assertFalse(mesh["crown_face_mask"].any())
         self.assertEqual(audit["triangles_in_cut_plane"],0)
         self.assertGreater(audit["cut_height"],-.67)

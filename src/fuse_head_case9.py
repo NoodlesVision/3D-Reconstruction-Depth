@@ -1,4 +1,4 @@
-"""Build a single observed head surface from case 9 full-frame depth estimates."""
+"""Fuse a three-view depth triplet into one observed radial head surface."""
 
 import argparse
 import json
@@ -8,18 +8,25 @@ import cv2
 import numpy as np
 from scipy import ndimage
 
+from head_depth_boundary import crown_depth_fringe, crown_edge_gaps
+from reconstruction_kernels import backproject_head, make_mesh, radial_bins, radial_samples, smoothstep
+
 
 VIEWS = ("F", "L", "R")
 
 
-def smoothstep(t):
-    t = np.clip(t, 0, 1)
-    return t * t * (3 - 2 * t)
+def frame_polygon(points, source_size, reference_size, transform):
+    native = (np.asarray(points) + .5) * source_size / reference_size - .5
+    return native @ transform[:2, :2].T + transform[:2, 2]
 
 
-def head_samples(depth_dir, outlines, silhouette_margin):
+def polygon_mask(points, shape):
+    return cv2.fillPoly(np.zeros(shape, dtype=np.uint8), [np.rint(points).astype(np.int32)], 1)
+
+
+def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge):
     cameras, positions, reliability = {}, {}, {}
-    silhouette = {}
+    silhouette, frames = {}, {}
     reference_size = np.array([outlines["reference_width"], outlines["reference_height"]])
     with np.load(depth_dir / "F.npz", allow_pickle=False) as f:
         front = f["world_to_camera"]
@@ -32,40 +39,25 @@ def head_samples(depth_dir, outlines, silhouette_margin):
             source_size = np.array([int(archive["native_width"]), int(archive["native_height"])])
             frame = archive["native_to_frame"]
         h, w = depth.shape
-        outline = (np.asarray(outlines["polygons"][view]) + .5) * source_size / reference_size - .5
-        outline = outline @ frame[:2, :2].T + frame[:2, 2]
-        mask = np.zeros(depth.shape, dtype=np.uint8)
-        cv2.fillPoly(mask, [np.rint(outline).astype(np.int32)], 1)
-        valid &= mask > 0
-        if not valid.any():
+        outline = frame_polygon(outlines["polygons"][view], source_size, reference_size, frame)
+        mask = polygon_mask(outline, depth.shape)
+        depth_poly = outlines.get("depth_polygons", {}).get(view) if refine_crown_edge else None
+        depth_envelope = None
+        if depth_poly is not None:
+            bounds = frame_polygon(depth_poly, source_size, reference_size, frame)
+            depth_envelope = polygon_mask(bounds, depth.shape)
+        limit = outlines.get("capture_limits", {}).get(view)
+        capture_limit = None
+        if limit is not None:
+            bounds = frame_polygon(limit, source_size, reference_size, frame)
+            capture_limit = polygon_mask(bounds, depth.shape)
+            if depth_envelope is not None:
+                valid &= capture_limit > 0
+        if not np.any(valid & (mask > 0)):
             raise ValueError(f"No depth samples inside the head outline for {view}")
-        edge_distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
-        silhouette[view] = mask.copy()
-        # A camera-side cradle occludes a narrow section of the crown. Only
-        # for cross-view outline testing, bridge that top contour indentation.
-        top = int(.265 * h)
-        top_contour = np.rint(outline[outline[:, 1] < top + .035 * h]).astype(np.int32)
-        if len(top_contour) >= 3:
-            hull = np.zeros_like(mask)
-            cv2.fillConvexPoly(hull, cv2.convexHull(top_contour), 1)
-            silhouette[view][:top] |= hull[:top]
-        # Lightly filter sensor-grid variation, avoiding blur between depths
-        # across the annotated silhouette.
-        support = ndimage.gaussian_filter(valid.astype(np.float32), .82)
-        numerator = ndimage.gaussian_filter(np.where(valid, depth, 0), .82)
-        depth = numerator / np.maximum(support, 1e-6)
-        y, x = np.indices(depth.shape, dtype=np.float32)
-        xy = np.stack((x, y, np.ones_like(x)), axis=-1)
-        local = (xy @ np.linalg.inv(intrinsics).T) * depth[..., None]
-        normals = np.cross(np.gradient(local, axis=1), np.gradient(local, axis=0))
-        cosine = np.abs(np.einsum("ijk,ijk->ij", normals, local)) / np.maximum(
-            np.linalg.norm(normals, axis=-1) * np.linalg.norm(local, axis=-1), 1e-8,
-        )
-        confidence = np.clip(conf[valid] / np.median(conf[valid]), .18, 2)
-        boundary = .12 + .88 * smoothstep((edge_distance[valid] - 1) / 5)
-        reliability[view] = confidence * boundary * np.clip(cosine[valid], .14, 1)**1.35
-        world = (local[valid] - world_to_camera[:3, 3]) @ world_to_camera[:3, :3]
-        positions[view] = world @ front[:3, :3].T + front[:3, 3]
+        frames[view] = {"depth": depth, "confidence": conf, "valid": valid, "mask": mask,
+                        "intrinsics": intrinsics, "world_to_camera": world_to_camera, "capture_limit": capture_limit,
+                        "depth_envelope": depth_envelope}
         center = -world_to_camera[:3, :3].T @ world_to_camera[:3, 3]
         front_center = center @ front[:3, :3].T + front[:3, 3]
         cameras[view] = {
@@ -76,9 +68,37 @@ def head_samples(depth_dir, outlines, silhouette_margin):
             "frame_from_native": frame.tolist(),
             "center_in_front": front_center.tolist(),
         }
+        if depth_envelope is not None:
+            silhouette[view] = mask | depth_envelope
+            continue
+        silhouette[view] = mask.copy()
+        # A camera-side cradle occludes a narrow section of the crown. Only
+        # for cross-view outline testing, bridge that top contour indentation.
+        top = int(.265 * h)
+        top_contour = np.rint(outline[outline[:, 1] < top + .035 * h]).astype(np.int32)
+        if len(top_contour) >= 3:
+            hull = np.zeros_like(mask)
+            cv2.fillConvexPoly(hull, cv2.convexHull(top_contour), 1)
+            silhouette[view][:top] |= hull[:top]
+
+    recovered = crown_depth_fringe(frames) if refine_crown_edge else {}
+    for view, frame in frames.items():
+        depth, conf, mask = frame["depth"], frame["confidence"], frame["mask"]
+        valid = frame["valid"] & (mask > 0)
+        if refine_crown_edge:
+            valid |= recovered[view]
+        intrinsics, world_to_camera = frame["intrinsics"], frame["world_to_camera"]
+        edge_distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+        # Lightly filter sensor-grid variation, avoiding blur between depths
+        # across the annotated silhouette.
+        support = ndimage.gaussian_filter(valid.astype(np.float32), .82)
+        numerator = ndimage.gaussian_filter(np.where(valid, depth, 0), .82)
+        depth = numerator / np.maximum(support, 1e-6)
+        positions[view], reliability[view] = backproject_head(
+            depth, valid, conf, edge_distance, np.linalg.inv(intrinsics), world_to_camera, front)
     if silhouette_margin:
         positions, reliability = constrain_samples(front, cameras, silhouette, positions, reliability, silhouette_margin)
-    return front, cameras, positions, reliability
+    return front, cameras, positions, reliability, {v: int(m.sum()) for v, m in recovered.items()}
 
 
 def constrain_samples(front, cameras, masks, positions, reliability, margin):
@@ -127,36 +147,19 @@ def radial_observations(cameras, points, weights, depth_offset):
     pivot = np.array([(high[0] + low[0]) / 2, (high[1] + low[1]) / 2, median[2] + depth_offset * half_width])
     observations = {}
     for view in VIEWS:
-        rel = points[view] - pivot
-        radius = np.linalg.norm(rel, axis=1)
-        theta = np.arctan2(rel[:, 0], -rel[:, 2])
-        beta = np.arcsin(rel[:, 1] / radius)
-        camera_direction = np.asarray(cameras[view]["center_in_front"]) - pivot
-        yaw = np.arctan2(camera_direction[0], -camera_direction[2])
-        # The chart ends behind the ears and stays clear of the back-side seam.
-        use = (np.abs(theta) < np.deg2rad(135)) & (np.abs(beta) < np.deg2rad(87))
-        use &= (radius > .20 * half_width) & (radius < 2.8 * half_width)
-        quality = weights[view] * np.exp(-.5 * ((theta - yaw) / .85)**2)
-        if view == "F":
-            quality *= 1 + 3.5 * np.exp(-(theta / .72)**4)
-        observations[view] = (np.column_stack((theta[use], beta[use])), radius[use], quality[use])
+        observations[view] = radial_samples(points[view], weights[view], pivot,
+                                            np.asarray(cameras[view]["center_in_front"]), half_width, view == "F")
     return pivot, observations
 
 
-def radius_map(observations, lower, upper, height, width, clean_boundary):
+def radius_map(observations, lower, upper, height, width, clean_boundary, refine_crown_edge):
     cutoff = max(2.2, width / 240)
     shape = height, width
     grid_weights, grid_radii, counts = [], [], []
     for view in VIEWS:
         angles, radii, quality = observations[view]
-        pixel = (angles - lower) / (upper - lower) * [width - 1, height - 1]
-        x, y = np.rint(pixel).astype(np.int32).T
-        valid = (x >= 0) & (x < width) & (y >= 0) & (y < height)
-        index = y[valid] * width + x[valid]
-        raw = np.bincount(index, minlength=width * height).reshape(shape)
+        raw, w, r = radial_bins(angles, radii, quality, lower, upper, width, height)
         distance = ndimage.distance_transform_edt(raw == 0)
-        w = np.bincount(index, weights=quality[valid], minlength=width * height).reshape(shape)
-        r = np.bincount(index, weights=quality[valid] * radii[valid], minlength=width * height).reshape(shape)
         local_w = ndimage.gaussian_filter(w, 1.25)
         local_r = ndimage.gaussian_filter(r, 1.25) / np.maximum(local_w, 1e-12)
         coverage = ndimage.gaussian_filter(raw.astype(np.float64), 1.25)
@@ -193,6 +196,9 @@ def radius_map(observations, lower, upper, height, width, clean_boundary):
         crown_fill = closed & ~domain & near & (beta[:, None] < -.68)
         domain |= crown_fill
 
+    smoothed_edge = crown_edge_gaps(domain, lower, upper) if refine_crown_edge else np.zeros_like(domain)
+    domain |= smoothed_edge
+
     # Use a smooth low-frequency value where adjoining observations leave a
     # small unsupported chart fragment. Keep the mapped support elsewhere.
     indices = ndimage.distance_transform_edt(~observed, return_distances=False, return_indices=True)
@@ -211,37 +217,17 @@ def radius_map(observations, lower, upper, height, width, clean_boundary):
     return final, domain, {
         "interpolated_head_chart_cells": int(np.count_nonzero(domain & ~observed)),
         "cradle_gap_crown_cells": int(np.count_nonzero(crown_fill)),
+        "smoothed_crown_edge_cells": int(np.count_nonzero(smoothed_edge)),
         "chart_cells_observed_by_each_view": {
             view: int(np.count_nonzero((count > 0) & domain)) for view, count in zip(VIEWS, counts)
         },
     }, observed
 
 
-def make_mesh(radial, domain, lower, upper, pivot, front):
-    height, width = radial.shape
-    theta, beta = np.meshgrid(np.linspace(lower[0], upper[0], width), np.linspace(lower[1], upper[1], height))
-    directions = np.stack((np.cos(beta) * np.sin(theta), np.sin(beta), -np.cos(beta) * np.cos(theta)), axis=-1)
-    local = pivot + directions * radial[..., None]
-    world = (local - front[:3, 3]) @ front[:3, :3]
-    xx, yy = np.meshgrid(np.linspace(.025, .975, width), np.linspace(.975, .025, height))
-    uv = np.column_stack((xx.ravel(), yy.ravel()))
-    index = np.arange(width * height, dtype=np.int32).reshape(height, width)
-    top_left, top_right, bottom_left, bottom_right = (
-        index[:-1, :-1], index[:-1, 1:], index[1:, :-1], index[1:, 1:],
-    )
-    faces = np.concatenate((
-        np.stack((top_left, bottom_left, top_right), axis=-1).reshape(-1, 3),
-        np.stack((top_right, bottom_left, bottom_right), axis=-1).reshape(-1, 3),
-    ))
-    faces = faces[domain.ravel()[faces].all(axis=1)]
-    used, index = np.unique(faces, return_inverse=True)
-    return world.reshape(-1, 3)[used], index.reshape(faces.shape).astype(np.int32), uv[used]
-
-
-def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, record_support=False):
+def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, record_support=False, *, refine_crown_edge=False):
     cv2.setNumThreads(4)
     spec = json.loads(roi.read_text(encoding="utf-8"))
-    front, cameras, points, weights = head_samples(depth, spec, silhouette_margin)
+    front, cameras, points, weights, recovered = head_samples(depth, spec, silhouette_margin, refine_crown_edge)
     pivot, observations = radial_observations(cameras, points, weights, depth_offset)
     all_angles = np.concatenate([observation[0] for observation in observations.values()])
     lower, upper = np.quantile(all_angles, [.00015, .99985], axis=0)
@@ -251,7 +237,8 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
     height = int(np.sqrt(target / .62 / aspect))
     for _ in range(3):
         width = round(height * aspect)
-        values, domain, metrics, observed = radius_map(observations, lower, upper, height, width, bool(silhouette_margin))
+        values, domain, metrics, observed = radius_map(observations, lower, upper, height, width, bool(silhouette_margin),
+                                                       refine_crown_edge)
         vertices, faces, uv = make_mesh(values, domain, lower, upper, pivot, front)
         if abs(len(vertices) - target) < .008 * target:
             break
@@ -267,6 +254,7 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
     report = {
         "method": "single observed radius per angular coordinate, shared three-view depth",
         "template_geometry": None,
+        "geometry_backend": "python",
         "source_roi": roi.name,
         "source_depth": depth.name,
         "input_head_samples": {view:len(points[view]) for view in VIEWS},
@@ -279,6 +267,10 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
         "cross_view_silhouette_margin_px": silhouette_margin,
         **metrics,
     }
+    if refine_crown_edge:
+        report["recovered_crown_depth_pixels"] = recovered
+        if "depth_polygons" in spec:
+            report["depth_outline"] = "upper_convex_envelope"
     (output / "geometry_report.json").write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
 

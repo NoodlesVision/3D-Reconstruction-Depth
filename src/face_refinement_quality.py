@@ -177,3 +177,20 @@ def validate_local_geometry(vertices, refined, triangles, protected, edges=None)
             "introduced_pair_examples": [list(divmod(int(key), len(faces))) for key in introduced[:12]],
         },
     }
+
+
+def verify_local_geometry(vertices, refined, faces, protected):
+    # Faces outside the swept bounding box cannot intersect a changed face
+    # either before or after the correction.
+    a, b = vertices[faces], refined[faces]
+    lower = np.minimum(a.min(axis=1), b.min(axis=1))
+    upper = np.maximum(a.max(axis=1), b.max(axis=1))
+    changed = np.any((~protected)[faces], axis=1)
+    if not changed.any():
+        raise ValueError("No visible nose vertices in the source frontal camera")
+    margin = np.ptp(vertices, axis=0).max()*1e-8
+    eligible = np.all((lower <= upper[changed].max(axis=0)+margin)
+                      & (upper >= lower[changed].min(axis=0)-margin), axis=1)
+    checks = validate_local_geometry(vertices, refined, faces[eligible], protected)
+    checks["swept_bounding_box_candidates"] = int(eligible.sum())
+    return checks

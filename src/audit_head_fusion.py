@@ -1,16 +1,11 @@
-"""Compare two texture bakes on the same head, including a marked orbit-view surface."""
+"""Project and compare texture bakes in shared camera views."""
 
-import argparse
-import filecmp
-import json
-from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from anchor_front_head_texture import FRONT_REVIEW
-from texture_head_case9 import VIEWS, project, rasterize, read_mask, read_mesh, sample_rgb
+from texture_head_case9 import project, rasterize, sample_rgb
 
 
 def mip_chain(image):
@@ -122,129 +117,3 @@ def save_panels(panels, path, labels=("V4", "V5", "Photo reference")):
             contact.paste(Image.fromarray(image).resize((pw, ph), Image.Resampling.LANCZOS), (i * pw, yy + 24))
         yy += 24 + ph
     contact.save(path)
-
-
-def audit(base, candidate, photos, masks, review, output, metadata=None, labels=("V4", "V5", "Photo reference"),
-          appearance=None):
-    if not all(filecmp.cmp(base / file, candidate / file, shallow=False) for file in ("mesh.npz", "camera.json")):
-        raise ValueError("This comparison requires identical geometry, UVs and cameras")
-    meta = json.loads((metadata or base / "texture_report.json").read_text())
-    cams = json.loads((base / "camera.json").read_text())["views"]
-    outline_wh, outlines = read_mask(masks)
-    shot = json.loads(review.read_text())
-    vertices, faces, uv, uv_faces = read_mesh(base / "mesh.npz")
-    wh = np.array(meta["atlas_wh"])
-    margin = meta["gutter_texels"] / wh
-    uv = uv * (1 - 2 * margin) + margin
-    atlases = []
-    for directory in (base, candidate):
-        with Image.open(directory / "head.png") as original:
-            if tuple(wh) != original.size:
-                raise ValueError("Comparison requires the same atlas size and UV layout")
-            atlases.append(mip_chain(np.array(original.convert("RGB"))))
-    with Image.open(candidate / "detail_source.png") as label:
-        owners = np.asarray(label)
-    with Image.open(candidate / "owner_control.png") as control:
-        planned = np.asarray(control)
-    report, panels, capture_panels = {}, [], []
-    for view in ("marked", *VIEWS):
-        if view == "marked":
-            w, h = shot["width"], shot["height"]
-            k, pose = shot["intrinsics"], shot["world_to_camera"]
-            source = shot["reference_view"]
-        else:
-            w, h = cams[view]["frame_size_wh"]
-            k, pose = cams[view]["intrinsics"], cams[view]["world_to_camera"]
-            source = view
-        ids, xy, world, _ = screen_surface(vertices, faces, uv, uv_faces, wh,
-                                           {"intrinsics": k, "world_to_camera": pose}, (w, h))
-        visible = ids >= 0
-        images = [filtered_render(chain, xy, visible) for chain in atlases]
-        if appearance is not None:
-            images[1] = appearance(view, xy, visible, images[1])
-        tx, ty = np.rint(xy[visible]).astype(int).T
-        source_map = np.zeros((h, w), np.uint8)
-        source_map[visible] = owners[ty, tx]
-        px, py = ((xy[visible] + .5) * np.array(planned.shape[1::-1]) / wh).astype(int).T
-        planned_map = np.zeros_like(source_map)
-        planned_map[visible] = planned[py, px]
-        record = cams[source]
-        frame_xy, source_z = project(world, np.asarray(record["intrinsics"]), np.asarray(record["world_to_camera"]))
-        native = np.linalg.inv(record["frame_from_native"])
-        xy[visible] = frame_xy @ native[:2, :2].T + native[:2, 2]
-        with Image.open(photos / f"{source}_img_cross.jpg") as original:
-            photo = filtered_render(mip_chain(np.array(original.convert("RGB"))), xy, visible)
-        if view == "marked":
-            sp, sz = project(vertices, np.asarray(record["intrinsics"]), np.asarray(record["world_to_camera"]))
-            _, _, _, source_depth, _ = rasterize(sp.astype(np.float32), faces, *record["frame_size_wh"], sz)
-            fx, fy = np.rint(frame_xy).astype(int).T
-            inside = (fx >= 0) & (fx < source_depth.shape[1]) & (fy >= 0) & (fy < source_depth.shape[0])
-            supported = inside.copy()
-            supported[inside] &= np.abs(source_depth[fy[inside], fx[inside]] - source_z[inside]) < .012
-            valid = np.zeros_like(visible)
-            valid[visible] = supported
-            photo[~valid] = 34
-            mask = cv2.fillPoly(np.zeros_like(ids, dtype=np.uint8), [np.array(shot["roi_xy"], np.int32)], 1) > 0
-            if not valid[mask].all():
-                raise ValueError("Marked patch is not fully visible in its photographic reference")
-            beyond = cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 5)
-            regions = {"user_marked_cheek": mask,
-                       "surrounding_15px": (beyond > 0) & (beyond <= 15) & valid}
-            target = mask
-        else:
-            c = cams["F"]
-            fp, _ = project(world, np.array(c["intrinsics"]), np.array(c["world_to_camera"]))
-            fn = np.linalg.inv(c["frame_from_native"])
-            ref = ((fp @ fn[:2, :2].T + fn[:2, 2]) + .5) * [600 / c["native_size_wh"][0],
-                                                              900 / c["native_size_wh"][1]] - .5
-            box = FRONT_REVIEW["cheeks"][1 if view == "L" else 0]
-            target = np.zeros_like(visible)
-            target[visible] = np.all((ref >= box[:2]) & (ref <= box[2:]), axis=1)
-            native_outline = (outlines[view] + .5) * np.asarray(record["native_size_wh"]) / outline_wh - .5
-            transform = np.asarray(record["frame_from_native"])
-            contour = native_outline @ transform[:2, :2].T + transform[:2, 2]
-            head = cv2.fillPoly(np.zeros_like(ids, dtype=np.uint8),
-                                [np.rint(contour * 16).astype(np.int32)], 1, shift=4) > 0
-            target &= head
-            regions = {"head": visible & head, "near_cheek": target}
-            xx, yy, ww, hh = cv2.boundingRect(regions["head"].astype(np.uint8))
-            crop = np.s_[max(0, yy - 8):yy + hh + 8, max(0, xx - 8):xx + ww + 8]
-            capture_panels.append((view, [image[crop] for image in (*images, photo)]))
-        report[view] = {name: compare(photo, images, mask) for name, mask in regions.items()}
-        report[view]["planned_source_boundaries"] = transition_check(
-            photo, images, planned_map, regions["head"] if view != "marked" else target
-        )
-        vals, counts = np.unique(source_map[target], return_counts=True)
-        report[view]["native_detail_source_counts_in_crop"] = dict(zip(vals.tolist(), counts.tolist()))
-        if view in ("marked", "L"):
-            if view == "marked":
-                cut = np.s_[:, :]
-            else:
-                xx, yy, ww, hh = cv2.boundingRect(target.astype(np.uint8))
-                cut = np.s_[max(0, yy - 52):min(h, yy + hh + 54), max(0, xx - 58):min(w, xx + ww + 60)]
-            samples = [image[cut] for image in (images[0], images[1], photo)]
-            if view == "marked":
-                marked = samples[0].copy()
-                cv2.polylines(marked, [np.asarray(shot["roi_xy"], dtype=np.int32)], True,
-                              (235, 100, 54), 1, lineType=cv2.LINE_AA)
-                panels.append(("Screenshot angle", [marked, *samples[1:]]))
-                xx, yy, ww, hh = cv2.boundingRect(target.astype(np.uint8))
-                pad = (hh - ww) // 2 + 5
-                zoom = np.s_[max(0, yy - 8):yy + hh + 8, max(0, xx - pad):xx + ww + pad]
-                panels.append(("Marked cheek", [image[zoom] for image in samples]))
-            else:
-                panels.append(("Left cheek", samples))
-    output.mkdir(exist_ok=True)
-    (output / "seam_comparison.json").write_text(json.dumps(report, indent=2) + "\n")
-    save_panels(panels, output / "seam_comparison.png", labels)
-    save_panels(capture_panels, output / "capture_comparison.png", labels)
-    print(json.dumps(report, indent=2), flush=True)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("base", "candidate", "photos", "masks", "review", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    args = parser.parse_args()
-    cv2.setNumThreads(3)
-    audit(args.base, args.candidate, args.photos, args.masks, args.review, args.output)

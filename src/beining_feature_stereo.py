@@ -10,7 +10,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from beining_inputs import VIEWS, write_json
-from refine_case9_nose import _verify_local_geometry
+from face_refinement_quality import verify_local_geometry
 from texture_head_case9 import project, rasterize, smoothstep
 
 
@@ -121,7 +121,7 @@ def fit_surface(mesh, cameras, sources, photos):
             return np.concatenate(errors+[1.7*a/bounds])
 
         opt = least_squares(loss, params, bounds=(-bounds, bounds), loss="soft_l1", f_scale=1.5,
-                            max_nfev=55, x_scale=bounds, ftol=1e-5)
+                            max_nfev=90, x_scale=bounds, ftol=1e-5)
         if not opt.success:
             return None, {"applied": False, "reason": f"photometric fit did not converge at scale {stage}"}
         params = opt.x
@@ -159,7 +159,7 @@ def fit_surface(mesh, cameras, sources, photos):
     dz[np.unique(ff[mesh["crown_face_mask"]])] = 0.
     local = vv @ ef[:3, :3].T+ef[:3, 3]
     refined = vv+dz[:, None]*(local/z[:, None] @ inv[:3, :3].T)
-    audit = _verify_local_geometry(vv, refined, ff, dz == 0)
+    audit = verify_local_geometry(vv, refined, ff, dz == 0)
     report["geometry_checks"] = audit
     if not audit["accepted"] or audit["counts"]["moved_unprotected_boundary_vertices"]:
         report["reason"] = "candidate changes mesh topology, shape bounds or an open boundary"

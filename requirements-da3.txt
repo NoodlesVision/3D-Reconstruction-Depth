@@ -1,4 +1,4 @@
-# Optional, in the CUDA environment after installing PyTorch and torchvision.
+# Inference dependencies for run_beining.py after installing PyTorch and torchvision.
 # face-alignment is used by the multi-set photo preparation and registration pipeline.
 face-alignment==1.3.5
 # Keep the wheel required by face-alignment at the same version as the headless build.
