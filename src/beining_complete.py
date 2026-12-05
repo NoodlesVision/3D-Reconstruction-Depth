@@ -1,6 +1,7 @@
 """Build a continuous textured head from a fresh DA3 RGB triplet."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -22,6 +23,7 @@ from beining_forehead import anchor_frontal_hairline, frontal_hairline_field
 from beining_inputs import VIEWS, write_json
 from beining_overlap import facial_mask
 from beining_photo_binding import bind_photos
+from beining_v3_overlay import apply_v3_overlay
 from face_refinement_quality import verify_local_geometry
 from file_hash import digest
 from fuse_head_case9 import frame_mask, reconstruct
@@ -142,7 +144,7 @@ def build_geometry(inputs, work, face_mesh):
     return surface, depth
 
 
-def refine_frontal_texture(inputs, depth, out):
+def refine_frontal_texture(inputs, depth, out, photo_sources=None):
     hair_path = inputs / "hair_F.png"
     if not hair_path.is_file():
         return
@@ -170,6 +172,8 @@ def refine_frontal_texture(inputs, depth, out):
     report = load(out / "texture_report.json")
     report["frontal_hairline"] = dict(audit, source="F", photo_sha256=record["photo_sha256"])
     if audit["applied"]:
+        if photo_sources is not None:
+            photo_sources[anchored] = 0
         Image.fromarray(updated).save(texture_path, compress_level=3)
         preview_path = out / "texture_sources.jpg"
         with Image.open(preview_path) as image:
@@ -181,7 +185,7 @@ def refine_frontal_texture(inputs, depth, out):
     write_json(out / "texture_report.json", report)
 
 
-def bake_surface(inputs, surface, depth, out):
+def bake_surface(inputs, surface, depth, out, *, v3_helper=None):
     # Crop empty UV margins before computing source-derived sampling density.
     with np.load(surface / "mesh.npz", allow_pickle=False) as saved:
         mesh = dict(saved)
@@ -193,11 +197,12 @@ def bake_surface(inputs, surface, depth, out):
         measured_jaw = dict(masks)
     sources = load(inputs / "sources.json")["views"]
     face_masks = [facial_mask(inputs, view, sources[view]["sha256"]) for view in VIEWS]
-    bake(argparse.Namespace(mesh=out / "mesh.npz", inference=depth, images=inputs / "photos",
-                            masks=inputs / "head_rois.json", native_density=True, gutter=14,
-                            graphcut_seams=True, seam_leveling=True, strict_depth=.04,
-                            relaxed_depth=.105, complete_chart=True, mask_extensions=measured_jaw,
-                            face_masks=face_masks), out)
+    args = argparse.Namespace(mesh=out / "mesh.npz", inference=depth, images=inputs / "photos",
+                              masks=inputs / "head_rois.json", native_density=True, gutter=14,
+                              graphcut_seams=True, seam_leveling=True, strict_depth=.04,
+                              relaxed_depth=.105, complete_chart=True, mask_extensions=measured_jaw,
+                              face_masks=face_masks)
+    photo_sources = bake(args, out, keep_photo_sources=v3_helper is not None)
     texture = load(out / "texture_report.json")
     inset = texture["gutter_texels"] / np.asarray(texture["atlas_wh"])
     mesh["uv"] = mesh["uv"] * (1 - 2 * inset) + inset
@@ -205,7 +210,9 @@ def bake_surface(inputs, surface, depth, out):
     for name in ("camera.json", "geometry_report.json", "alignment_report.json"):
         shutil.copyfile(surface / name, out / name)
     shutil.copyfile(depth / "report.json", out / "depth_report.json")
-    refine_frontal_texture(inputs, depth, out)
+    refine_frontal_texture(inputs, depth, out, photo_sources)
+    if v3_helper is not None:
+        apply_v3_overlay(args, out, photo_sources, v3_helper)
 
 
 def geometry_metrics(vertices, faces):
@@ -343,11 +350,18 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--face-mesh", type=Path)
     parser.add_argument("--reference", type=Path, help="Optional prior Poisson result of the same input triplet")
+    installed_helper = Path(__file__).resolve().parents[1] / "build" / "sdk190-v3" / "sdk190_v3_overlay"
+    parser.add_argument("--sdk190-v3-helper", type=Path, default=installed_helper,
+                        help="Path to the compiled SDK190 V3 overlay helper")
     args = parser.parse_args()
     inputs = args.inputs.resolve(strict=True)
     output = args.output.absolute()
     if output.exists() or output.is_symlink() or output.resolve().is_relative_to(inputs):
         parser.error("Choose a new output directory outside the prepared captures")
+    v3_helper = args.sdk190_v3_helper.resolve()
+    if not v3_helper.is_file() or not os.access(v3_helper, os.X_OK):
+        parser.error("Build the SDK190 V3 helper as described in docs/continuous-uv.md "
+                     "or provide its executable with --sdk190-v3-helper")
     output.parent.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(2)
     with TemporaryDirectory(dir=output.parent, prefix=".beining-complete-") as temporary:
@@ -355,7 +369,7 @@ def main():
         out = work / "result"
         out.mkdir()
         surface, depth = build_geometry(inputs, work, args.face_mesh)
-        bake_surface(inputs, surface, depth, out)
+        bake_surface(inputs, surface, depth, out, v3_helper=v3_helper)
         finish_delivery(inputs, out, args.reference)
         out.rename(output)
     print(output / "viewer.html", flush=True)

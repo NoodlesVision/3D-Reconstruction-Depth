@@ -1,6 +1,7 @@
 __pycache__/
 .venv*/
 /runs/
+/build/
 /.beining-build-*/
 # Local case assets contain identifiable photographs and derived facial geometry.
 /beining-test/

@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.16)
+project(depth_sdk190_v3_overlay LANGUAGES CXX)
+
+set(SDK190_SOURCE_DIR "" CACHE PATH "SDK190 checkout containing the pinned V3 implementation")
+set(V3_SOURCE "${SDK190_SOURCE_DIR}/cpp/src/texture_v3.cpp")
+set(V3_INCLUDE "${SDK190_SOURCE_DIR}/cpp/include")
+if(NOT EXISTS "${V3_SOURCE}" OR NOT EXISTS "${V3_INCLUDE}/face3d/texture_v3.hpp"
+   OR NOT EXISTS "${V3_INCLUDE}/face3d/core.hpp")
+    message(FATAL_ERROR "Set SDK190_SOURCE_DIR to the SDK190 checkout described in docs/continuous-uv.md")
+endif()
+file(SHA256 "${V3_SOURCE}" V3_SOURCE_SHA)
+file(SHA256 "${V3_INCLUDE}/face3d/texture_v3.hpp" V3_HEADER_SHA)
+file(SHA256 "${V3_INCLUDE}/face3d/core.hpp" CORE_HEADER_SHA)
+if(NOT V3_SOURCE_SHA STREQUAL "185d795d0f62b055e815a08a2b9cf0accd68cad1570c53eacd5c62f2a17c7c70"
+   OR NOT V3_HEADER_SHA STREQUAL "21cd72ac867b1624e7e4b21bc4585224f81eec08efa3d0e28293da250eea4bbd"
+   OR NOT CORE_HEADER_SHA STREQUAL "0f36f57cf8173620f51e9c336ba38008c1e9a43b5a2412d428d0581029b3bdd3")
+    message(FATAL_ERROR "V3 needs the pinned SDK190 source aee1529439f5d5071a765f6538d07b88da640db9")
+endif()
+
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+find_path(OPENCV_HEADERS opencv2/core.hpp PATH_SUFFIXES opencv4 opencv5)
+find_library(OPENCV_CORE opencv_core)
+find_library(OPENCV_IMGPROC opencv_imgproc)
+find_path(EIGEN_HEADERS Eigen/Core PATH_SUFFIXES eigen3)
+find_path(JSON_HEADERS nlohmann/json.hpp)
+if(NOT OPENCV_HEADERS OR NOT OPENCV_CORE OR NOT OPENCV_IMGPROC OR NOT EIGEN_HEADERS OR NOT JSON_HEADERS)
+    message(FATAL_ERROR "Install OpenCV Core/Imgproc, Eigen3 and nlohmann-json development files")
+endif()
+
+add_executable(sdk190_v3_overlay overlay.cpp "${V3_SOURCE}")
+set_target_properties(sdk190_v3_overlay PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_features(sdk190_v3_overlay PRIVATE cxx_std_17)
+target_include_directories(sdk190_v3_overlay PRIVATE "${V3_INCLUDE}"
+    "${OPENCV_HEADERS}" "${EIGEN_HEADERS}" "${JSON_HEADERS}")
+target_link_libraries(sdk190_v3_overlay PRIVATE "${OPENCV_IMGPROC}" "${OPENCV_CORE}" OpenMP::OpenMP_CXX)
+if(MSVC)
+    target_compile_options(sdk190_v3_overlay PRIVATE /fp:strict)
+else()
+    target_compile_options(sdk190_v3_overlay PRIVATE -ffp-contract=off -fno-fast-math)
+endif()

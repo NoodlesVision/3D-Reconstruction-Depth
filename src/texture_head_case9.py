@@ -460,7 +460,7 @@ def visible_audit(camera, uv, uv_faces, sources):
     }
 
 
-def bake(args, out):
+def bake(args, out, *, keep_photo_sources=False):
     vertices, faces, uv, uv_faces = read_mesh(args.mesh)
     if uv is None:
         raise ValueError("V5 requires the angular UV chart from the radial fusion stage")
@@ -562,6 +562,7 @@ def bake(args, out):
     recovered_count = sum(recovered.values()) if recovered is not None else 0
     support_count += recovered_count
     complete = getattr(args, "complete_chart", False)
+    photo_sources = source.copy() if keep_photo_sources else None
     del ids, bary_a, bary_b, cameras, loaded
     gap_radius = min(args.gutter, max(1, round(max(width, height) / 512)))
     if complete:
@@ -619,6 +620,7 @@ def bake(args, out):
     if complete and matched:
         report["lower_photo_boundary_tone_texels"] = matched
     (out / "texture_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return photo_sources
 
 
 def main():
