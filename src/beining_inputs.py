@@ -129,6 +129,7 @@ def prepare_case(case, dest, parser, detector, review=None):
         Image.fromarray(mask * 255).save(dest / f"mask_{view}.png")
         hair_path = dest / f"hair_{view}.png"
         Image.fromarray(((labels == 17) & (mask > 0)).astype(np.uint8)*255).save(hair_path)
+        Image.fromarray((np.isin(labels, (7, 8)) & (mask > 0)).astype(np.uint8)*255).save(dest / f"ears_{view}.png")
         roi["polygons"][view] = poly.tolist()
         roi["photo_sha256"][view] = fingerprint
         native = (points + .5) * wh / 512 - .5

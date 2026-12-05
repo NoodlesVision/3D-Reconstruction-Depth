@@ -242,7 +242,7 @@ def control_observations(size, uv, uv_faces, vertices, faces, normals, cameras, 
 def extend_rgb(color, source, covered, gutter, gap_radius):
     """Pad UV islands and close only tiny gaps between photographic texels."""
     supported = source >= 0
-    if supported.any():
+    if gap_radius > 0 and supported.any():
         distance, labels = cv2.distanceTransformWithLabels(
             (~supported).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
         )
@@ -263,9 +263,34 @@ def extend_rgb(color, source, covered, gutter, gap_radius):
     return int(small_gaps.sum()), int(margin.sum())
 
 
-def write_obj(out, vertices, faces, uv, uv_faces, normals):
-    with (out / "head.obj").open("w", encoding="ascii") as obj:
-        obj.write("mtllib head.mtl\n")
+def complete_chart_color(color, source, covered, gutter):
+    """Continue neighboring color into unobserved parts of a continuous head chart."""
+    filled, _ = extend_rgb(color, source, covered, gutter, np.inf)
+    missing = covered & (source < 0)
+    if missing.any():
+        # Soften the extrapolated color without filtering any photographed texel.
+        height, width = covered.shape
+        small = (max(1, width // 8), max(1, height // 8))
+        tone = cv2.resize(color * covered[..., None], small, interpolation=cv2.INTER_AREA).astype(np.float32)
+        support = cv2.resize(covered.astype(np.float32), small, interpolation=cv2.INTER_AREA)
+        near = cv2.GaussianBlur(tone, (0, 0), 2.2)
+        near /= np.maximum(cv2.GaussianBlur(support, (0, 0), 2.2)[..., None], 1e-4)
+        far = cv2.GaussianBlur(tone, (0, 0), 14.)
+        far /= np.maximum(cv2.GaussianBlur(support, (0, 0), 14.)[..., None], 1e-4)
+        seen = cv2.resize((source >= 0).astype(np.uint8), small, interpolation=cv2.INTER_NEAREST)
+        distance = cv2.distanceTransform(1 - seen, cv2.DIST_L2, 5)
+        fill = near + (far - near) * smoothstep(distance, 4., 26.)[..., None]
+        smooth = cv2.resize(fill.clip(0, 255).astype(np.uint8), (width, height), interpolation=cv2.INTER_LINEAR)
+        color[missing] = smooth[missing]
+        del smooth
+    color[~covered] = 0
+    _, padding = extend_rgb(color, source, covered, gutter, 0)
+    return filled, padding
+
+
+def write_obj(out, vertices, faces, uv, uv_faces, normals, *, name="head"):
+    with (out / f"{name}.obj").open("w", encoding="ascii") as obj:
+        obj.write(f"mtllib {name}.mtl\n")
         np.savetxt(obj, vertices, fmt="v %.17g %.17g %.17g")
         np.savetxt(obj, uv, fmt="vt %.10g %.10g")
         np.savetxt(obj, normals, fmt="vn %.9g %.9g %.9g")
@@ -274,19 +299,20 @@ def write_obj(out, vertices, faces, uv, uv_faces, normals):
         np.savetxt(obj, corner_refs, fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
 
 
-def write_package(out):
-    with ZipFile(out / "head_textured.zip", "w", ZIP_DEFLATED, compresslevel=3) as archive:
-        for name in ("head.obj", "head.mtl", "head.png"):
-            archive.write(out / name, arcname=name, compress_type=ZIP_STORED if name.endswith(".png") else ZIP_DEFLATED)
+def write_package(out, *, name="head", texture_name="head.png"):
+    with ZipFile(out / f"{name}_textured.zip", "w", ZIP_DEFLATED, compresslevel=3) as archive:
+        for member in (f"{name}.obj", f"{name}.mtl", texture_name):
+            archive.write(out / member, arcname=member,
+                          compress_type=ZIP_STORED if member.endswith(".png") else ZIP_DEFLATED)
 
 
-def write_scene(out, vertices, faces, uv, uv_faces, normals, color, source):
-    write_obj(out, vertices, faces, uv, uv_faces, normals)
-    (out / "head.mtl").write_text(
-        "newmtl photographic_atlas\nKa 1 1 1\nKd 1 1 1\nKs 0 0 0\nd 1\nillum 1\nmap_Kd head.png\n",
+def write_scene(out, vertices, faces, uv, uv_faces, normals, color, source, *, name="head", texture_name="head.png"):
+    write_obj(out, vertices, faces, uv, uv_faces, normals, name=name)
+    (out / f"{name}.mtl").write_text(
+        f"newmtl photographic_atlas\nKa 1 1 1\nKd 1 1 1\nKs 0 0 0\nd 1\nillum 1\nmap_Kd {texture_name}\n",
         encoding="ascii",
     )
-    Image.fromarray(color).save(out / "head.png", compress_level=3)
+    Image.fromarray(color).save(out / texture_name, compress_level=3)
     palette = np.array(
         [[34, 35, 40], UNOBSERVED, (75, 151, 225), (224, 135, 64), (77, 180, 117),
          (193, 118, 204), (210, 145, 211), (173, 123, 189)],
@@ -295,7 +321,7 @@ def write_scene(out, vertices, faces, uv, uv_faces, normals, color, source):
     legend_map = Image.fromarray(palette[source + 2])
     legend_map.thumbnail((1050, 1050), Image.Resampling.NEAREST)
     legend_map.save(out / "texture_sources.jpg", quality=92)
-    write_package(out)
+    write_package(out, name=name, texture_name=texture_name)
 
 
 def visible_audit(camera, uv, uv_faces, sources):
@@ -399,8 +425,13 @@ def bake(args, out):
         print(json.dumps({"seam_leveling": leveling}), flush=True)
     del ids, bary_a, bary_b, cameras, loaded
     gap_radius = min(args.gutter, max(1, round(max(width, height) / 512)))
-    filled_gaps, padding = extend_rgb(color, source, covered, args.gutter, gap_radius)
-    write_scene(out, vertices, faces, uv, uv_faces, normals, color, source)
+    complete = getattr(args, "complete_chart", False)
+    if complete:
+        filled_gaps, padding = complete_chart_color(color, source, covered, args.gutter)
+    else:
+        filled_gaps, padding = extend_rgb(color, source, covered, args.gutter, gap_radius)
+    product = {"name": "face", "texture_name": "face_texture.png"} if complete else {}
+    write_scene(out, vertices, faces, uv, uv_faces, normals, color, source, **product)
     for index, view in enumerate(VIEWS):
         view_audit[view]["owner_texels"] = int((source == index).sum())
     report = {
@@ -421,7 +452,8 @@ def bake(args, out):
         "relaxed_projection_texels": support_count - strict_count,
         "photographic_projection_texels": support_count,
         "photographic_projection_fraction": support_count / int(covered.sum()),
-        "small_gap_padding_texels": filled_gaps,
+        "small_gap_padding_texels": filled_gaps if not complete else 0,
+        "extrapolated_chart_texels": filled_gaps if complete else 0,
         "small_gap_radius_texels": gap_radius,
         "unobserved_texels_after_padding": (
             int(covered.sum()) - support_count - filled_gaps

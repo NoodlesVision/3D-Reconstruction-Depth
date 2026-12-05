@@ -24,7 +24,7 @@ def polygon_mask(points, shape):
     return cv2.fillPoly(np.zeros(shape, dtype=np.uint8), [np.rint(points).astype(np.int32)], 1)
 
 
-def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge):
+def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_masks=None):
     cameras, positions, reliability = {}, {}, {}
     silhouette, frames = {}, {}
     reference_size = np.array([outlines["reference_width"], outlines["reference_height"]])
@@ -82,6 +82,7 @@ def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge):
             silhouette[view][:top] |= hull[:top]
 
     recovered = crown_depth_fringe(frames) if refine_crown_edge else {}
+    protected = {}
     for view, frame in frames.items():
         depth, conf, mask = frame["depth"], frame["confidence"], frame["mask"]
         valid = frame["valid"] & (mask > 0)
@@ -96,12 +97,17 @@ def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge):
         depth = numerator / np.maximum(support, 1e-6)
         positions[view], reliability[view] = backproject_head(
             depth, valid, conf, edge_distance, np.linalg.inv(intrinsics), world_to_camera, front)
+        if ear_masks is not None and view in ear_masks:
+            ear = cv2.resize(ear_masks[view], depth.shape[::-1], interpolation=cv2.INTER_NEAREST)
+            protected[view] = ear[valid] > 0
+            reliability[view][protected[view]] = np.maximum(reliability[view][protected[view]], .20)
     if silhouette_margin:
-        positions, reliability = constrain_samples(front, cameras, silhouette, positions, reliability, silhouette_margin)
+        positions, reliability = constrain_samples(front, cameras, silhouette, positions, reliability,
+                                                   silhouette_margin, protected)
     return front, cameras, positions, reliability, {v: int(m.sum()) for v, m in recovered.items()}
 
 
-def constrain_samples(front, cameras, masks, positions, reliability, margin):
+def constrain_samples(front, cameras, masks, positions, reliability, margin, protected=None):
     fields = {
         view: cv2.distanceTransform(mask, cv2.DIST_L2, 5)
         - cv2.distanceTransform(1 - mask, cv2.DIST_L2, 5)
@@ -114,6 +120,8 @@ def constrain_samples(front, cameras, masks, positions, reliability, margin):
         # Most disagreements to remove are below the two ear lobes. Side-only
         # ear rims and the crown are valid even when another view is occluded.
         jaw = smoothstep((height_fraction - .67) / .085)
+        if protected and source in protected:
+            jaw[protected[source]] = 0
         lower_mask = jaw > 0
         clear = np.full(len(xyz), np.inf, dtype=np.float32)
         for view in VIEWS:
@@ -224,21 +232,112 @@ def radius_map(observations, lower, upper, height, width, clean_boundary, refine
     }, observed
 
 
-def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, record_support=False, *, refine_crown_edge=False):
+def fitted_crown(radii, valid, horizontal, depthward):
+    # Fit a low-curvature radius field to reliable upper-head samples in
+    # direction coordinates. A quadratic also stays finite at the upper pole.
+    design = np.stack((np.ones_like(horizontal), horizontal, depthward, horizontal ** 2,
+                       horizontal * depthward, depthward ** 2), axis=-1)
+    samples, reference = design[valid], radii[valid]
+    if len(reference) < 50:
+        return radii
+    weights = np.ones(len(reference))
+    for _ in range(3):
+        coefficients = np.linalg.lstsq(samples * weights[:, None], reference * weights, rcond=None)[0]
+        error = (samples @ coefficients - reference) / (.025 * np.median(reference))
+        weights = (1 + error ** 2) ** -.5
+    minimum, maximum = np.quantile(reference, [.02, .98])
+    return np.clip(design @ coefficients, minimum, maximum)
+
+
+def complete_surface(values, domain, observed, lower, upper, pivot, camera, landmarks):
+    """Fair the sampled radial surface and continue the upper rim into a smooth crown."""
+    height, width = values.shape
+    yaw, pitch = np.meshgrid(np.linspace(lower[0], upper[0], width),
+                             np.linspace(lower[1], upper[1], height))
+    scale = height / 340
+    first = np.min(np.where(domain, pitch, np.inf), axis=0)
+    central = first[(np.abs(yaw[0]) < .55) & np.isfinite(first)]
+    if not len(central):
+        raise ValueError("No measured crown in the main head chart")
+    top = max(np.deg2rad(-86.5), np.quantile(central, .24) - .26)
+    rear_limit = np.deg2rad(130) - np.deg2rad(42) * smoothstep((-pitch - .35) / .60)
+    # Taper the frontal crown extension toward the upper side rims. The
+    # height reference comes from this subject, including the recorded hair.
+    upper_rim = top + .16 * (yaw / 1.65) ** 2
+    additions = ((pitch >= upper_rim) & (pitch < first) & np.isfinite(first)
+                 & (np.abs(yaw) < 1.76) & (first - pitch < .49) & (first < -.48))
+    clipped = (domain | additions) & (np.abs(yaw) < rear_limit)
+    signed = ndimage.distance_transform_edt(clipped) - ndimage.distance_transform_edt(~clipped)
+    crown_rim = smoothstep((-pitch - .48) / .32)
+    smooth_rim = ndimage.gaussian_filter(signed, 2.5 * scale)
+    clipped = (smooth_rim + crown_rim * (ndimage.gaussian_filter(signed, 7 * scale) - smooth_rim)) > 0
+    labels, _ = ndimage.label(clipped)
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+    if sizes.max() == 0:
+        raise ValueError("Empty head after crown regularization")
+    finished = ndimage.binary_fill_holes(labels == sizes.argmax())
+
+    # Pull the unmeasured cap radius from the observed crown. Fair it more
+    # strongly than the visible face, where the eyelids, nose and lips keep detail.
+    nearest = tuple(ndimage.distance_transform_edt(~domain, return_distances=False, return_indices=True))
+    radii = np.where(domain, values, values[nearest])
+    def smooth(sigma):
+        weight = ndimage.gaussian_filter(finished.astype(float), sigma * scale)
+        return ndimage.gaussian_filter(radii * finished, sigma * scale) / np.maximum(weight, 1e-8)
+
+    direction = np.stack((np.cos(pitch) * np.sin(yaw), np.sin(pitch),
+                          -np.cos(pitch) * np.cos(yaw)), axis=-1)
+    local = pivot + direction * radii[..., None]
+    projected = local @ np.asarray(camera["intrinsics"]).T
+    xy = projected[..., :2] / np.maximum(projected[..., 2:], 1e-6)
+    frame = np.asarray(camera["frame_from_native"])
+    points = landmarks @ frame[:2, :2].T + frame[:2, 2]
+    eye = np.mean(np.linalg.norm(points[[36, 42]] - points[[39, 45]], axis=1))
+    distance = np.full(radii.shape, np.inf)
+    for pl, pr in ((36, 42), (42, 48), (27, 36), (48, 60)):
+        band = points[pl:pr]
+        extent = np.maximum(np.ptp(band, axis=0) * .62, .25 * eye)
+        scaled = (xy - band.mean(0)) / extent
+        distance = np.minimum(distance, np.linalg.norm(scaled, axis=-1))
+    feature = (1 - smoothstep((distance - .72) / 1.25)) * (1 - smoothstep((np.abs(yaw) - .68) / .52))
+    crown = smoothstep((-pitch - .47) / .38)
+    regular = smooth(2.8)
+    filtered = regular + .82 * feature * (smooth(.85) - regular)
+    fit_domain = observed & domain & (pitch < -.52) & (np.abs(yaw) < 1.72)
+    fit_domain &= ndimage.distance_transform_edt(domain) > 5 * scale
+    dome = fitted_crown(regular, fit_domain, direction[..., 0], direction[..., 2])
+    filtered += crown * (dome - filtered)
+    return filtered, finished, {
+        "added_crown_cells": int((finished & ~domain & (pitch < -.53)).sum()),
+        "removed_rim_cells": int((domain & ~finished).sum()),
+        "interpolated_chart_cells": int((finished & ~observed).sum()),
+        "upper_crown_angle_degrees": float(np.rad2deg(top)),
+    }
+
+
+def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, record_support=False, *,
+                refine_crown_edge=False, front_landmarks=None, ear_masks=None):
     cv2.setNumThreads(4)
     spec = json.loads(roi.read_text(encoding="utf-8"))
-    front, cameras, points, weights, recovered = head_samples(depth, spec, silhouette_margin, refine_crown_edge)
+    front, cameras, points, weights, recovered = head_samples(depth, spec, silhouette_margin, refine_crown_edge, ear_masks)
     pivot, observations = radial_observations(cameras, points, weights, depth_offset)
     all_angles = np.concatenate([observation[0] for observation in observations.values()])
     lower, upper = np.quantile(all_angles, [.00015, .99985], axis=0)
     lower -= .045
     upper += .045
+    if front_landmarks is not None:
+        lower[1] = min(lower[1], np.deg2rad(-87))
     aspect = (upper[0] - lower[0]) / (upper[1] - lower[1])
     height = int(np.sqrt(target / .62 / aspect))
     for _ in range(3):
         width = round(height * aspect)
         values, domain, metrics, observed = radius_map(observations, lower, upper, height, width, bool(silhouette_margin),
                                                        refine_crown_edge)
+        if front_landmarks is not None:
+            values, domain, completion = complete_surface(values, domain, observed, lower, upper, pivot,
+                                                          cameras["F"], np.asarray(front_landmarks))
+            metrics["continuous_surface"] = completion
         vertices, faces, uv = make_mesh(values, domain, lower, upper, pivot, front)
         if abs(len(vertices) - target) < .008 * target:
             break
@@ -252,7 +351,8 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
     np.savez_compressed(output / "mesh.npz", vertices=vertices, faces=faces, uv=uv, **extra)
     (output / "camera.json").write_text(json.dumps({"views": cameras}, indent=2)+"\n", encoding="utf-8")
     report = {
-        "method": "single observed radius per angular coordinate, shared three-view depth",
+        "method": ("one surface fitted to three-view depth, with a fair upper dome"
+                   if front_landmarks is not None else "single observed radius per angular coordinate, shared three-view depth"),
         "template_geometry": None,
         "geometry_backend": "python",
         "source_roi": roi.name,
