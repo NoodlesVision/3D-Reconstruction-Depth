@@ -1,6 +1,8 @@
-# 连续 UV 三视重建
+# Python 连续 UV 三视重建
 
 `feature/continuous-uv-head` 基于 `main` 的 V5 提交 `62fd080`，新增 [`src/beining_complete.py`](../src/beining_complete.py) 用于生成连续 UV 版。当前分支也可以按 README 用 [`run_beining.py`](../run_beining.py) 运行 V5。
+
+本文记录原 Python 实现与测试数据。使用原生 CUDA C++ 时，按 [C++ 构建和运行说明](giant-cuda.md) 准备依赖并执行。
 
 ## 与 `main` 的异同
 

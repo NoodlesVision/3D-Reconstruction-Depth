@@ -1,0 +1,8 @@
+# group sha256 path-relative-to-cache source-url
+runtime 1e47a08338ca73a6d6a21d37fd060b26b993b672bc6ddf6295fe474df2592001 checkpoint-giant-1.1/model.safetensors https://huggingface.co/depth-anything/DA3-GIANT-1.1/resolve/72ee9f89ce4e50d704e9d55ee9c646ec8dc25a19/model.safetensors
+runtime 0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f face-parsing.onnx https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18.onnx
+generated c5f117ed65a34124c3b7096a3dd08873fb208e03f956f7ad3446ce830f66fa42 landmarks-onnx/s3fd.onnx -
+generated a86af06c6d367798e1deea2587a0613ebb27f747ed22e2ab1fb110ea82a45525 landmarks-onnx/fan68.onnx -
+export cd938726adb1f15f361263cce2db9cb820c42585fa8796ec72ce19107f369a46 landmark-sources/2DFAN4-cd938726ad.zip https://www.adrianbulat.com/downloads/python-fan/2DFAN4-cd938726ad.zip
+export 619a31681264d3f7f7fc7a16a42cbbe8b23f31a256f75a366e5a1bcd59b33543 landmark-sources/s3fd-619a316812.pth https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth
+export 0d6b85c05030826de7bffe4da05a7737529f7e955d844786ec9c09d8974656ce landmark-sources/net_s3fd.py https://raw.githubusercontent.com/1adrianb/face-alignment/c94dd024b1f5410ef160ff82a8423141e2bbb6b4/face_alignment/detection/sfd/net_s3fd.py

@@ -2,11 +2,15 @@
 
 用同一次采集的正面、左侧和右侧照片估计深度与相机，将有效深度融合成头部网格，再用三张原照烘焙纹理。当前保留 V5 平滑轮廓版，并附有下颌与耳缘的白模对照。
 
-本分支另提供连续 UV 重建入口。两个流程共享三视估深、径向融合和原照烘焙的基础代码。运行连续 UV 版和对照 `main` 的具体步骤见[连续 UV 重建](docs/continuous-uv.md)。
+本分支提供从原照运行的 DA3-GIANT-1.1 原生 CUDA C++ 连续 UV 流程。构建和运行无需 Python 或 LibTorch。构建依赖、权重下载与校验、离线部署和实测结果见 [C++ 使用说明](docs/giant-cuda.md)。
+
+原 Python 连续 UV 流程及其与 `main` 中 V5 的差异见 [Python 连续 UV 重建](docs/continuous-uv.md)。
 
 ## 查看已有结果
 
-打开 [0–6 号和 11 号测试结果](http://127.0.0.1:8780/index.html)。远程 VS Code 转发服务器的 8780 端口即可查看。服务未启动时，可从项目根目录用下面的命令启动。
+在验证服务器上通过 8792 端口查看 [C++ 的 0–6 号和 11 号结果](http://127.0.0.1:8792/giant-native-cpp/index.html)。
+
+Python [V5 测试结果](http://127.0.0.1:8780/index.html)使用 8780 端口。服务未启动时，可从项目根目录运行以下命令。
 
 ```bash
 busybox httpd -f -p 127.0.0.1:8780 -c "$PWD/web/httpd.conf" \
@@ -17,7 +21,7 @@ busybox httpd -f -p 127.0.0.1:8780 -c "$PWD/web/httpd.conf" \
 
 ## 从原照重建
 
-在 [CUDA 和模型环境](docs/da3.md)就绪后，从项目根目录运行。默认输入根目录为 `beining-test`。每组使用数字子目录，标准文件名为 `F_img_cross.jpg`、`L_img_cross.jpg` 和 `R_img_cross.jpg`。
+运行 Python V5 时，先准备 [CUDA 和模型环境](docs/da3.md)，再从项目根目录执行。默认输入根目录为 `beining-test`。每组使用数字子目录，标准文件名为 `F_img_cross.jpg`、`L_img_cross.jpg` 和 `R_img_cross.jpg`。
 
 ```bash
 DEPS="$HOME/.cache/3d-reconstruct-depth"
