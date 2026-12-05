@@ -102,7 +102,7 @@ def source_boundary(labels):
     return boundary
 
 
-def photo_bands(base, colors, quality, frontal_preference, previous_front):
+def photo_bands(base, colors, quality, frontal_preference, previous_front, *, allow_empty=False):
     """A native detail owner and a common, slowly varying exposure for each UV location."""
     h, w = base.shape[:2]
     unit = max(h, w) / 1536
@@ -127,6 +127,8 @@ def photo_bands(base, colors, quality, frontal_preference, previous_front):
 
     overlap = ((scores > .05 * scores.max(axis=-1, keepdims=True)).sum(axis=-1) >= 2)
     if not overlap.any():
+        if allow_empty:
+            return owner, [], {"applied": False, "reason": "No co-observed face for exposure matching"}
         raise ValueError("No co-observed head surface suitable for texture harmonization")
     previous_scores = quality.copy()
     previous_scores[..., 0] = previous_front
@@ -184,18 +186,29 @@ def surface_samples(ids, a, b, active, vertices, faces, normals):
     return points, directions
 
 
-def control_plan(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, profile):
+def facial_sample(camera, face, native_xy):
+    scale = np.asarray(face.shape[::-1]) / camera.photo.shape[1::-1]
+    x, y = np.rint((native_xy + .5) * scale - .5).astype(np.int32).T
+    return face[y.clip(0, face.shape[0] - 1), x.clip(0, face.shape[1] - 1)]
+
+
+def control_plan(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, profile,
+                 *, face_masks=None, photographed=None):
     h, w = atlas.shape[:2]
     scale = min(1., 1536 / max(w, h))
     wh = (round(scale * w), round(scale * h))
     ids, a, b = atlas_raster(uv, uv_faces, *wh)
     active = (ids >= 0) & ~crown[np.maximum(ids, 0)]
+    if photographed is not None:
+        active &= cv2.resize(photographed.astype(np.uint8), wh, interpolation=cv2.INTER_NEAREST_EXACT) > 0
     points, directions = surface_samples(ids, a, b, active, vertices, faces, normals)
     base = cv2.resize(atlas, wh, interpolation=cv2.INTER_AREA).astype(np.float32)
     colors, scores = [], np.zeros((*ids.shape, len(cameras)), np.float32)
     frontal_preference = np.zeros(ids.shape, np.float32)
     for i, camera in enumerate(cameras):
         xy, confidence, _ = sample_camera(camera, points, directions, False, .040, .105)
+        if face_masks is not None:
+            confidence *= facial_sample(camera, face_masks[i], xy)
         ok = confidence > 0
         scores[active, i] = confidence
         small = cv2.resize(camera.photo, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -205,22 +218,27 @@ def control_plan(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, 
         colors.append(color)
         if i == 0:
             previous_front = np.zeros(ids.shape, np.float32)
-            previous_front[active] = sample_camera(camera, points, directions, True, .040, .105)[1]
-            _, feature_weight, _ = feature_flags(camera, profile)
-            transform = np.linalg.inv(camera.frame_to_native)
-            features = remap_field(feature_weight, xy @ transform[:2, :2].T + transform[:2, 2])
+            old_quality = sample_camera(camera, points, directions, True, .040, .105)[1]
+            previous_front[active] = np.where(ok, old_quality, 0)
             rotation = camera.world_to_camera[:3, :3]
             ray = -camera.world_to_camera[:3, 3] @ rotation - points
             facing = np.einsum("ni,ni->n", ray, directions) / np.maximum(np.linalg.norm(ray, axis=1), 1e-8)
             # Prefer the frontal photograph on forward-facing surfaces, not on oblique cheeks.
-            frontal_preference[active] = np.maximum(features, smoothstep(facing, .71, .91))
-    return photo_bands(base, colors, scores, frontal_preference, previous_front)
+            preference = smoothstep(facing, .71, .91)
+            if profile is not None and len(xy):
+                _, feature_weight, _ = feature_flags(camera, profile)
+                transform = np.linalg.inv(camera.frame_to_native)
+                features = remap_field(feature_weight, xy @ transform[:2, :2].T + transform[:2, 2])
+                preference = np.maximum(features, preference)
+            frontal_preference[active] = preference
+    return photo_bands(base, colors, scores, frontal_preference, previous_front, allow_empty=face_masks is not None)
 
 
-def render_native(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, owner, bands):
+def render_native(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, owner, bands,
+                  *, raster=None, face_masks=None, photographed=None):
     h, w = atlas.shape[:2]
     ch, cw = owner.shape
-    ids, a, b = atlas_raster(uv, uv_faces, w, h)
+    ids, a, b = raster if raster is not None else atlas_raster(uv, uv_faces, w, h)
     result = atlas.copy()
     provenance = np.zeros((h, w), np.uint8)
     detail_counts = np.zeros(len(cameras), np.int64)
@@ -233,6 +251,8 @@ def render_native(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras,
         y = (y + top + .5) * ch / h - .5
         chosen = cv2.remap(owner, x, y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE)
         active = (ids[rows] >= 0) & (chosen >= 0) & ~crown[np.maximum(ids[rows], 0)]
+        if photographed is not None:
+            active &= photographed[rows]
         if not active.any():
             continue
         points, directions = surface_samples(ids[rows], a[rows], b[rows], active, vertices, faces, normals)
@@ -247,6 +267,8 @@ def render_native(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras,
                 continue
             xy, score, _ = sample_camera(camera, points[take], directions[take], False, .040, .105)
             good = score > 0
+            if face_masks is not None:
+                good &= facial_sample(camera, face_masks[i], xy)
             take, xy = take[good], xy[good]
             tone = cv2.remap(band.tone, x, y, cv2.INTER_LINEAR)[active][take]
             delta[take] += tone * trust[take, None]
@@ -265,6 +287,25 @@ def render_native(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras,
         result[rows][active] = output
         changed += int(np.any(output != previous, axis=1).sum())
     return result, provenance, detail_counts, changed
+
+
+def harmonize_face(atlas, source, vertices, faces, uv, uv_faces, normals, cameras, face_masks, raster):
+    """Level the photographed face overlap before the atlas is extended into unseen areas."""
+    face_masks = [cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0 for mask in face_masks]
+    photographed = source >= 0
+    crown = np.zeros(len(faces), dtype=bool)
+    owner, bands, selection = control_plan(atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, None,
+                                           face_masks=face_masks, photographed=photographed)
+    if not bands:
+        return atlas, selection
+    result, provenance, counts, changed = render_native(
+        atlas, vertices, faces, uv, uv_faces, crown, normals, cameras, owner, bands,
+        raster=raster, face_masks=face_masks, photographed=photographed,
+    )
+    full_detail = (provenance > 0) & (provenance <= len(cameras))
+    source[full_detail] = provenance[full_detail].astype(np.int8) - 1
+    return result, {"applied": bool(changed), "changed_texels": changed, "control_wh": list(owner.shape[::-1]),
+                    "detail_texels": dict(zip(VIEWS, counts.tolist())), "graphcut": selection}
 
 
 def bake(base, inference, images, masks, frontal_profile, output):

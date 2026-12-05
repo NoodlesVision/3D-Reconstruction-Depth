@@ -4,6 +4,8 @@ import numpy as np
 
 from head_texture_seams import NEIGHBORS, select_overlap_sources, select_texel_sources
 from harmonize_head_texture import continue_exposure, photo_bands
+from texture_head_case9 import (Camera, level_lower_photo_boundary,
+                                photo_recovery_mask, sample_camera, sample_face_recovery)
 
 
 def apply_at_control_resolution(base, colors, owner, bands):
@@ -16,6 +18,57 @@ def apply_at_control_resolution(base, colors, owner, bands):
 
 
 class TestOverlapSeams(unittest.TestCase):
+    def test_lower_photo_boundary_is_feathered_without_changing_other_regions(self):
+        size = (180, 256)
+        source = np.full(size, -1, dtype=np.int8)
+        source[:, :104] = 0
+        recovered = np.zeros(size, dtype=bool)
+        recovered[134:163, 91:104] = True
+        color = np.full((*size, 3), 120, dtype=np.uint8)
+        color[:, 104:] = 165
+        before = color.copy()
+        count = level_lower_photo_boundary(color, source, np.ones(size, dtype=bool), recovered)
+        self.assertGreater(count, 0)
+        self.assertLess(int(color[150, 104, 0]) - int(color[150, 103, 0]), 20)
+        np.testing.assert_array_equal(color[:120], before[:120])
+        np.testing.assert_array_equal(color[:, -30:], before[:, -30:])
+
+    def test_recover_photo_after_local_depth_disagreement(self):
+        size = (32, 32)
+        photo = np.zeros((*size, 3), dtype=np.uint8)
+        depth = np.ones(size, dtype=np.float32)
+        mesh_depth = np.full(size, 1.07, dtype=np.float32)
+        intrinsics = np.array([[32, 0, 16], [0, 32, 16], [0, 0, 1]])
+        camera = Camera(photo, photo, depth, np.ones(size, np.float32), np.full(size, 10, np.float32),
+                        intrinsics, np.eye(4), np.eye(3), mesh_depth, None, None, None)
+        face = np.ones(size, dtype=np.uint8)
+        face[12, 14] = 0
+        depth[16, 24] = .83
+        mesh_depth[12, 20] = 1.02
+        mesh_depth[20, 12] = 1.21
+        xy = np.array([[6, 12], [14, 12], [20, 12], [23, 16], [12, 20], [6, 12]])
+        z = np.array([1.07, 1.07, 1.07, 1.07, 1.21, 1.07])
+        points = np.column_stack(((xy - 16) * z[:, None] / 32, z))
+        normals = np.tile([0., 0., -1.], (len(xy), 1))
+        normals[-1] *= -1
+        _, _, relaxed = sample_camera(camera, points, normals, False, .04, .105)
+        self.assertTrue((relaxed == 0).all())
+        sampled, score = sample_face_recovery(camera, photo_recovery_mask(camera, face),
+                                              points, normals, .04, .105)
+        np.testing.assert_allclose(sampled, xy)
+        np.testing.assert_array_equal(score > 0, [True, False, False, False, False, False])
+
+    def test_face_harmonization_can_skip_disjoint_photographs(self):
+        base = np.full((24, 48, 3), 110, np.float32)
+        quality = np.zeros((*base.shape[:2], 3), np.float32)
+        quality[:, :21, 0] = 1
+        quality[:, 26:, 1] = 1
+        owner, bands, report = photo_bands(base, [base] * 3, quality, quality[..., 0], quality[..., 0],
+                                           allow_empty=True)
+        self.assertEqual(bands, [])
+        self.assertFalse(report["applied"])
+        self.assertTrue((owner[:, 21:26] == -1).all())
+
     def test_graphcut_replaces_fragmented_boundary_in_overlap(self):
         y, x = np.indices((36, 72))
         checker = (x + y) % 2 == 0

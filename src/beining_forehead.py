@@ -59,6 +59,69 @@ def facing_camera(camera, points, normals):
     return np.einsum("ij,ij->i", ray, normals) / np.maximum(np.linalg.norm(ray, axis=1), 1e-8)
 
 
+def frontal_hairline_field(hair, landmarks):
+    """Feather around the photographed hairline and the upper forehead."""
+    left, right = [landmarks[i:i + 6].mean(axis=0) for i in (36, 42)]
+    span = np.linalg.norm(right - left)
+    if not np.isfinite(span) or span < 10 or not hair.any():
+        return np.zeros(hair.shape, np.float32)
+    tangent = (right - left) / span
+    up = np.array([tangent[1], -tangent[0]])
+    y, x = np.indices(hair.shape, dtype=np.float32)
+    local = (np.stack((x, y), axis=-1) - (left + right) * .5) / span
+    across, above = local @ tangent, local @ up
+    outside = cv2.distanceTransform((~hair).astype(np.uint8), cv2.DIST_L2, 5) / span
+    inside = cv2.distanceTransform(hair.astype(np.uint8), cv2.DIST_L2, 5) / span
+    weight = (smoothstep(above, .44, .72) * (1 - smoothstep(above, 1.64, 1.97))
+              * (1 - smoothstep(np.abs(across), .67, 1.03))
+              * (1 - smoothstep(outside, .32, .64)) * (1 - smoothstep(inside, .17, .43)))
+    return weight.astype(np.float32)
+
+
+def anchor_frontal_hairline(atlas, mesh, front, field):
+    """Keep native strands from one projected photo across the hair-to-skin transition."""
+    vertices, faces, uv = (mesh[key] for key in ("vertices", "faces", "uv"))
+    frame, _ = project(vertices, front.intrinsics, front.world_to_camera)
+    region = remap_field(field, frame) > .002
+    affected = faces[region[faces].any(axis=1) & ~mesh["crown_face_mask"]]
+    if not len(affected):
+        return atlas, None, {"applied": False, "reason": "No visible frontal hairline region"}
+    wh = np.array(atlas.shape[1::-1])
+    pos = ((uv * [1, -1] + [0, 1]) * wh - .5).astype(np.float32)
+    bounds = pos[affected.ravel()]
+    lo = np.maximum(0, np.floor(bounds.min(axis=0)).astype(int))
+    hi = np.minimum(wh, np.ceil(bounds.max(axis=0)).astype(int) + 1)
+    ids, a, b, _, overlap = rasterize(pos - lo, affected, *(hi - lo), np.empty(0, np.float32))
+    if overlap:
+        raise ValueError("Overlapping UV interiors in the frontal hairline")
+    normals = primary_normals(vertices, faces)
+    result = atlas.copy()
+    anchored = np.zeros(atlas.shape[:2], dtype=bool)
+    changed = 0
+    for top in range(0, len(ids), 64):
+        block = np.s_[top:top + 64]
+        valid = ids[block] >= 0
+        if not valid.any():
+            continue
+        points, directions = surface_samples(ids[block], a[block], b[block], valid, vertices, affected, normals)
+        frame, _ = project(points, front.intrinsics, front.world_to_camera)
+        xy, quality, _ = sample_camera(front, points, directions, False, .04, .105)
+        strength = remap_field(field, frame) * smoothstep(quality, .018, .12)
+        keep = strength > .003
+        rows, cols = np.nonzero(valid)
+        y, x = rows[keep] + lo[1] + top, cols[keep] + lo[0]
+        if not len(y):
+            continue
+        previous = atlas[y, x].astype(np.float32)
+        donor = sample_rgb(front.photo, xy[keep])
+        replacement = np.rint(previous + strength[keep, None] * (donor - previous)).clip(0, 255).astype(np.uint8)
+        result[y, x] = replacement
+        anchored[y, x] = strength[keep] >= .95
+        changed += int(np.count_nonzero(np.any(replacement != previous, axis=1)))
+    return result, anchored, {"applied": bool(changed), "changed_texels": changed,
+                              "frontal_core_texels": int(anchored.sum())}
+
+
 def validate_patch(patch, views, side, direction, landmarks, ready, distance, owner, *, reprojection=False):
     levels = mip_chain(patch)
     screen_uv, seen, supported, _, photo, old, held, _ = views[side]

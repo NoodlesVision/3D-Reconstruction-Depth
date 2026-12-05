@@ -63,6 +63,95 @@ def crown_depth_fringe(frames):
     return recovered
 
 
+def jaw_depth_fringe(frames, measured=None):
+    """Recover connected lower rim depth, including face pixels clipped by the fixture mask."""
+    neighborhoods = {}
+    for view, frame in frames.items():
+        mask = frame["mask"] > 0
+        rows = np.flatnonzero(mask.any(axis=1))
+        reach = max(2., .024 * (rows[-1] - rows[0] + 1))
+        neighborhoods[view] = ndimage.distance_transform_edt(~mask) <= reach
+    recovered = {}
+    for view, frame in frames.items():
+        depth, valid, mask = frame["depth"], frame["valid"], frame["mask"]
+        known = valid & (mask > 0)
+        rows, columns = np.nonzero(known)
+        top, bottom = rows.min(), rows.max()
+        height = bottom - top + 1
+        center = (columns.max() + columns.min()) / 2
+        x = np.arange(depth.shape[1]) - center
+        flank = x > 0 if view == "L" else (x < 0 if view == "R" else np.abs(x) > .19 * np.ptp(columns))
+        distance, nearest = ndimage.distance_transform_edt(~known, return_indices=True)
+        y = np.arange(depth.shape[0])[:, None]
+        matched_candidate = valid & flank & (y <= bottom - .028 * height)
+        if frame["capture_limit"] is not None:
+            matched_candidate &= frame["capture_limit"] > 0
+        face = frame.get("jaw_face_mask")
+        candidate = matched_candidate.copy()
+        if face is not None:
+            # The fixture exclusion can cut across the chin as well as the flanks.
+            candidate |= frame["raw_valid"] & face & (y <= bottom + .028 * height)
+        candidate &= ~known & (distance <= .045 * height) & (y >= top + .63 * height)
+        confidence = frame["confidence"]
+        typical_confidence = np.median(confidence[known])
+        candidate &= confidence >= .35 * typical_confidence
+        y, x = np.nonzero(candidate)
+        ny, nx = nearest[:, y, x]
+        z = depth[y, x]
+        anchor = depth[ny, nx]
+        # Check continuity along the outward direction of the source mask.
+        step = 4. / np.maximum(distance[y, x], 1.)
+        iy = np.rint(ny + (ny - y) * step).astype(int).clip(0, depth.shape[0] - 1)
+        ix = np.rint(nx + (nx - x) * step).astype(int).clip(0, depth.shape[1] - 1)
+        slope = np.where(known[iy, ix], (anchor - depth[iy, ix]) / 4., 0.)
+        predicted = anchor + slope * distance[y, x]
+        keep = (np.abs(z - predicted) <= .016 * anchor) & (np.abs(z - anchor) <= .04 * anchor)
+        y, x, z = y[keep], x[keep], z[keep]
+        local = (np.column_stack((x, y, np.ones(len(y)))) @ np.linalg.inv(frame["intrinsics"]).T) * z[:, None]
+        pose = frame["world_to_camera"]
+        world = (local - pose[:3, 3]) @ pose[:3, :3]
+        matched = np.zeros(len(y), bool)
+        corroborated = np.zeros(len(y), bool)
+        contradicted = np.zeros(len(y), bool)
+        for other, target in frames.items():
+            if other == view:
+                continue
+            pose = target["world_to_camera"]
+            local = world @ pose[:3, :3].T + pose[:3, 3]
+            z = local[:, 2]
+            xy = np.rint((local @ target["intrinsics"].T)[:, :2] / np.maximum(z[:, None], 1e-7))
+            h, w = target["depth"].shape
+            visible = (z > 0) & (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+            tx, ty = xy[visible].astype(int).T
+            residual = z[visible] - target["depth"][ty, tx]
+            tolerance = .024 * z[visible]
+            valid_depth = target["valid"][ty, tx]
+            matched[visible] |= neighborhoods[other][ty, tx] & valid_depth & (np.abs(residual) <= tolerance)
+            if face is not None:
+                observed_head = valid_depth & (target["mask"][ty, tx] > 0)
+                # A point behind the first surface can be occluded. A point
+                # in front of an observed surface contradicts that observation.
+                corroborated[visible] |= observed_head & (residual >= -tolerance)
+                contradicted[visible] |= observed_head & (residual < -tolerance)
+        matched &= matched_candidate[y, x]
+        supported = np.zeros(len(y), bool)
+        if face is not None:
+            # A continuous, confident sample in the source face is admissible
+            # when other views provide no observation at that location.
+            face_anchor = face[ny[keep], nx[keep]]
+            source_evidence = face_anchor & (confidence[y, x] >= .65 * typical_confidence)
+            supported = face[y, x] & ~contradicted & (corroborated | source_evidence)
+        fringe = np.zeros_like(known)
+        keep = matched | supported
+        fringe[y[keep], x[keep]] = True
+        recovered[view] = ndimage.binary_propagation(known, mask=known | fringe) & ~known
+        if measured is not None:
+            fringe[:] = False
+            fringe[y[supported], x[supported]] = True
+            measured[view] = recovered[view] & fringe
+    return recovered
+
+
 def crown_edge_gaps(domain, lower, upper):
     """Extend the open rim across valleys bracketed by nearby crown surface."""
     height, width = domain.shape

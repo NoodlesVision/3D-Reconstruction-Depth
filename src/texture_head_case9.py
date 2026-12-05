@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from file_hash import digest
+from fuse_head_case9 import frame_mask
 from head_texture_seams import apply_seam_leveling, control_size, select_overlap_sources, select_texel_sources
 from reconstruction_kernels import primary_normals, rasterize, sample_rgb, smoothstep
 
@@ -80,7 +81,7 @@ def project(points, intrinsics, extrinsics):
     return xyz[:, :2] / np.maximum(xyz[:, 2:3], 1e-8), camera_xyz[:, 2]
 
 
-def load_camera(view, inference, images, polygons, vertices, faces, native_lowpass=False):
+def load_camera(view, inference, images, polygons, vertices, faces, native_lowpass=False, *, mask_extension=None):
     photo_path = images / f"{view}_img_cross.jpg"
     prediction = inference / f"{view}.npz"
     with Image.open(photo_path) as source:
@@ -115,6 +116,10 @@ def load_camera(view, inference, images, polygons, vertices, faces, native_lowpa
     frame_polygon = native_polygon @ native_to_frame[:2, :2].T + native_to_frame[:2, 2]
     mask = np.zeros_like(depth, dtype=np.uint8)
     cv2.fillPoly(mask, [np.rint(frame_polygon * 16).astype(np.int32)], 1, shift=4)
+    if mask_extension is not None:
+        if mask_extension.shape != depth.shape:
+            raise ValueError(f"Mismatched depth and texture mask sizes for {view}")
+        mask |= mask_extension
     mask_distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
     valid &= np.isfinite(depth) & (depth > 0) & np.isfinite(conf) & (conf > 0)
     if not (valid & (mask > 0)).any():
@@ -179,14 +184,18 @@ def sample_camera(camera, points, normals, front, strict_depth, relaxed_depth):
     return xy, strict, relaxed
 
 
-def bake_rows(ids, a, b, vertices, faces, normals, cameras, strict_depth, relaxed_depth, planned):
-    """Choose one high-frequency source per texel and blend local low-frequency light."""
-    ids = ids[ids >= 0]
+def surface_points(ids, a, b, vertices, faces, normals):
     corners = faces[ids]
     weights = np.column_stack((a, b, 1 - a - b))
     points = np.einsum("ij,ijk->ik", weights, vertices[corners])
     directions = np.einsum("ij,ijk->ik", weights, normals[corners])
     directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-8)
+    return points, directions
+
+
+def bake_rows(ids, a, b, vertices, faces, normals, cameras, strict_depth, relaxed_depth, planned):
+    """Choose one high-frequency source per texel and blend local low-frequency light."""
+    points, directions = surface_points(ids[ids >= 0], a, b, vertices, faces, normals)
     projections = [
         sample_camera(camera, points, directions, index == 0, strict_depth, relaxed_depth)
         for index, camera in enumerate(cameras)
@@ -215,6 +224,75 @@ def bake_rows(ids, a, b, vertices, faces, normals, cameras, strict_depth, relaxe
     color = np.rint(np.clip(high + low, 0, 255)).astype(np.uint8)
     color[source < 0] = UNOBSERVED
     return color, source, int(strict_found.sum()), reassigned
+
+
+def photo_recovery_mask(camera, face):
+    """Require an interior face pixel and continuous measured depth around it."""
+    height, width = camera.depth.shape
+    margin = max(2, round(.003 * height))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1, 2 * margin + 1))
+    face_in_frame = frame_mask(face.astype(np.uint8), np.array(camera.photo.shape[1::-1]),
+                               (width, height), np.linalg.inv(camera.frame_to_native))
+    interior = cv2.erode(face_in_frame.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    near = cv2.erode(camera.depth, kernel)
+    far = cv2.dilate(camera.depth, kernel)
+    return (interior & (camera.mask_distance >= margin) & (near > 0)
+            & (far - near <= .028 * near) & (camera.confidence >= .10))
+
+
+def sample_face_recovery(camera, mask, points, normals, strict_depth, relaxed_depth):
+    """Recover a photo sample only where the mesh itself is the visible surface."""
+    frame_xy, z = project(points, camera.intrinsics, camera.world_to_camera)
+    height, width = mask.shape
+    in_frame = ((frame_xy >= -.5) & (frame_xy < np.array([width, height]) - .5)).all(axis=1)
+    x, y = np.rint(np.clip(frame_xy, 0, (width - 1, height - 1))).astype(np.int32).T
+    observed = camera.depth[y, x]
+    residual = (z - observed) / np.maximum(observed, 1e-6)
+    mesh_depth = camera.mesh_depth[y, x]
+    mesh_visible = np.abs(z - mesh_depth) <= np.maximum(z * .008, .001)
+    center = -camera.world_to_camera[:3, 3] @ camera.world_to_camera[:3, :3]
+    ray = center - points
+    cosine = (ray * normals).sum(axis=1) / np.maximum(np.linalg.norm(ray, axis=1), 1e-8)
+    xy = frame_xy @ camera.frame_to_native[:2, :2].T + camera.frame_to_native[:2, 2]
+    in_photo = ((xy >= 0) & (xy <= np.array(camera.photo.shape[1::-1]) - 1)).all(axis=1)
+    eligible = (mask[y, x] & in_frame & in_photo & (z > 0) & mesh_visible & (cosine >= .20)
+                & (residual > strict_depth) & (residual <= relaxed_depth))
+    score = np.zeros(len(points), dtype=np.float32)
+    score[eligible] = (cosine[eligible] ** 1.8 * (.45 + .55 * camera.confidence[y[eligible], x[eligible]])
+                       * np.exp(-residual[eligible] / strict_depth))
+    return xy, score
+
+
+def recover_face_photos(color, source, raster, vertices, faces, normals, cameras, face_masks,
+                        strict_depth, relaxed_depth):
+    """Replace otherwise extrapolated face texels with samples of the original photographs."""
+    ids, a, b = raster
+    masks = [photo_recovery_mask(camera, face) for camera, face in zip(cameras, face_masks)]
+    counts = np.zeros(len(cameras), dtype=np.int64)
+    recovered = None
+    for top in range(0, len(ids), 40):
+        rows = slice(top, top + 40)
+        missing = (ids[rows] >= 0) & (source[rows] < 0)
+        if not missing.any():
+            continue
+        points, directions = surface_points(ids[rows][missing], a[rows][missing], b[rows][missing],
+                                            vertices, faces, normals)
+        projections = [sample_face_recovery(camera, mask, points, directions, strict_depth, relaxed_depth)
+                       for camera, mask in zip(cameras, masks)]
+        scores = np.column_stack([score for _, score in projections])
+        owners, _ = select_texel_sources(scores, None)
+        y, x = np.nonzero(missing)
+        y += top
+        for i, (camera, (xy, _)) in enumerate(zip(cameras, projections)):
+            chosen = owners == i
+            if chosen.any():
+                if recovered is None:
+                    recovered = np.zeros(source.shape, dtype=bool)
+                color[y[chosen], x[chosen]] = np.rint(sample_rgb(camera.photo, xy[chosen])).astype(np.uint8)
+                source[y[chosen], x[chosen]] = i
+                recovered[y[chosen], x[chosen]] = True
+                counts[i] += int(chosen.sum())
+    return dict(zip(VIEWS, counts.tolist())), recovered
 
 
 def control_observations(size, uv, uv_faces, vertices, faces, normals, cameras, strict_depth, relaxed_depth):
@@ -263,7 +341,49 @@ def extend_rgb(color, source, covered, gutter, gap_radius):
     return int(small_gaps.sum()), int(margin.sum())
 
 
-def complete_chart_color(color, source, covered, gutter):
+def level_lower_photo_boundary(color, source, covered, recovered):
+    """Feather the lower-face photo handoff within its observed-to-filled boundary."""
+    height, width = covered.shape
+    if recovered[round(.70 * height):].sum() < max(16, round(.00005 * width * height)):
+        return 0
+    top = int(.66 * height)
+    crop = color[top:]
+    inner = covered[top:]
+    size = (width // 4, len(crop) // 4)
+    valid = cv2.resize(inner.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+    photographed = cv2.resize((source[top:] >= 0).astype(np.float32), size, interpolation=cv2.INTER_AREA) > .52
+    kernel = np.ones((3, 3), np.uint8)
+    contact = cv2.dilate((photographed & (valid > .3)).astype(np.uint8), kernel) > 0
+    contact &= cv2.dilate((~photographed & (valid > .3)).astype(np.uint8), kernel) > 0
+    if not contact.any():
+        return 0
+    distance = cv2.distanceTransform((~contact).astype(np.uint8), cv2.DIST_L2, 5)
+    pixels = cv2.resize(crop * inner[..., None], size, interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    def blur(sigma):
+        return (cv2.GaussianBlur(pixels, (0, 0), sigma)
+                / np.maximum(cv2.GaussianBlur(valid, (0, 0), sigma)[..., None], 1e-5))
+
+    fine = blur(1.25)
+    broad = blur(8.)
+    vertical = smoothstep(np.linspace(top / height, 1., size[1], dtype=np.float32), .69, .78)[:, None]
+    weight = .9 * vertical * (1 - smoothstep(distance, 1.4, 23.))
+    tone = (broad - fine).clip(-23, 23) * weight[..., None]
+    detail = .72 * vertical * (1 - smoothstep(distance, .65, 2.6))
+    native_size = (width, len(crop))
+    tone = cv2.resize(tone, native_size, interpolation=cv2.INTER_LINEAR)
+    detail = cv2.resize(detail, native_size, interpolation=cv2.INTER_LINEAR)
+    active = inner & ((np.abs(tone).max(axis=2) >= .1) | (detail >= .002))
+    if not active.any():
+        return 0
+    local = cv2.resize(fine, native_size, interpolation=cv2.INTER_LINEAR)[active]
+    before = crop[active].astype(np.float32)
+    after = np.rint(before + tone[active] + detail[active, None] * (local - before)).clip(0, 255).astype(np.uint8)
+    crop[active] = after
+    return int(np.any(after != before, axis=1).sum())
+
+
+def complete_chart_color(color, source, covered, gutter, *, recovered=None):
     """Continue neighboring color into unobserved parts of a continuous head chart."""
     filled, _ = extend_rgb(color, source, covered, gutter, np.inf)
     missing = covered & (source < 0)
@@ -283,9 +403,10 @@ def complete_chart_color(color, source, covered, gutter):
         smooth = cv2.resize(fill.clip(0, 255).astype(np.uint8), (width, height), interpolation=cv2.INTER_LINEAR)
         color[missing] = smooth[missing]
         del smooth
+    matched = level_lower_photo_boundary(color, source, covered, recovered) if recovered is not None else 0
     color[~covered] = 0
     _, padding = extend_rgb(color, source, covered, gutter, 0)
-    return filled, padding
+    return filled, padding, matched
 
 
 def write_obj(out, vertices, faces, uv, uv_faces, normals, *, name="head"):
@@ -346,7 +467,9 @@ def bake(args, out):
     geometry = vertices.astype(np.float32)
     normals = primary_normals(geometry, faces)
     polygons = read_mask(args.masks)
-    loaded = [load_camera(view, args.inference, args.images, polygons, geometry, faces, args.native_density) for view in VIEWS]
+    extensions = getattr(args, "mask_extensions", {})
+    loaded = [load_camera(view, args.inference, args.images, polygons, geometry, faces, args.native_density,
+                          mask_extension=extensions.get(view)) for view in VIEWS]
     cameras = [entry[0] for entry in loaded]
     view_audit = {view: entry[1] for view, entry in zip(VIEWS, loaded)}
     density = None
@@ -417,19 +540,37 @@ def bake(args, out):
     support_count = int((source >= 0).sum())
     if not support_count:
         raise ValueError("No atlas texels passed photo visibility. Check the camera frame, mesh winding, and masks.")
-    for index, view in enumerate(VIEWS):
-        view_audit[view].update(visible_audit(cameras[index], uv, uv_faces, source))
     leveling = None
     if args.seam_leveling:
         leveling = apply_seam_leveling(color, source, observations, np.moveaxis(scores > 0, -1, 0))
         print(json.dumps({"seam_leveling": leveling}), flush=True)
+    harmonization = None
+    face_masks = getattr(args, "face_masks", None)
+    recovered = None
+    recovered_mask = None
+    if face_masks is not None:
+        from harmonize_head_texture import harmonize_face
+
+        color, harmonization = harmonize_face(color, source, geometry, faces, uv, uv_faces, normals, cameras,
+                                              face_masks, (ids, bary_a, bary_b))
+        print(json.dumps({"face_harmonization": harmonization}), flush=True)
+        recovered, recovered_mask = recover_face_photos(color, source, (ids, bary_a, bary_b), geometry, faces, normals,
+                                                       cameras, face_masks, args.strict_depth, args.relaxed_depth)
+        print(json.dumps({"recovered_face_photo_texels": recovered}), flush=True)
+    for index, view in enumerate(VIEWS):
+        view_audit[view].update(visible_audit(cameras[index], uv, uv_faces, source))
+    recovered_count = sum(recovered.values()) if recovered is not None else 0
+    support_count += recovered_count
+    complete = getattr(args, "complete_chart", False)
     del ids, bary_a, bary_b, cameras, loaded
     gap_radius = min(args.gutter, max(1, round(max(width, height) / 512)))
-    complete = getattr(args, "complete_chart", False)
     if complete:
-        filled_gaps, padding = complete_chart_color(color, source, covered, args.gutter)
+        filled_gaps, padding, matched = complete_chart_color(
+            color, source, covered, args.gutter, recovered=recovered_mask,
+        )
     else:
         filled_gaps, padding = extend_rgb(color, source, covered, args.gutter, gap_radius)
+        matched = 0
     product = {"name": "face", "texture_name": "face_texture.png"} if complete else {}
     write_scene(out, vertices, faces, uv, uv_faces, normals, color, source, **product)
     for index, view in enumerate(VIEWS):
@@ -449,7 +590,7 @@ def bake(args, out):
         "gutter_texels": args.gutter,
         "covered_texels": int(covered.sum()),
         "strict_projection_texels": strict_count,
-        "relaxed_projection_texels": support_count - strict_count,
+        "relaxed_projection_texels": support_count - strict_count - recovered_count,
         "photographic_projection_texels": support_count,
         "photographic_projection_fraction": support_count / int(covered.sum()),
         "small_gap_padding_texels": filled_gaps if not complete else 0,
@@ -471,6 +612,12 @@ def bake(args, out):
         },
         "views": view_audit,
     }
+    if harmonization is not None:
+        report["face_harmonization"] = harmonization
+    if recovered is not None:
+        report["recovered_face_photo_texels"] = recovered
+    if complete and matched:
+        report["lower_photo_boundary_tone_texels"] = matched
     (out / "texture_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 

@@ -8,8 +8,8 @@ import cv2
 import numpy as np
 from scipy import ndimage
 
-from head_depth_boundary import crown_depth_fringe, crown_edge_gaps
-from reconstruction_kernels import backproject_head, make_mesh, radial_bins, radial_samples, smoothstep
+from head_depth_boundary import crown_depth_fringe, crown_edge_gaps, jaw_depth_fringe
+from reconstruction_kernels import backproject_head, make_mesh, radial_bins, radial_samples, rasterize, smoothstep
 
 
 VIEWS = ("F", "L", "R")
@@ -24,7 +24,14 @@ def polygon_mask(points, shape):
     return cv2.fillPoly(np.zeros(shape, dtype=np.uint8), [np.rint(points).astype(np.int32)], 1)
 
 
-def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_masks=None):
+def frame_mask(mask, source_size, frame_size, transform):
+    corners = frame_polygon(np.array([[0, 0], [1, 0], [0, 1]]), source_size, mask.shape[::-1], transform)
+    affine = np.column_stack(((corners[1:] - corners[0]).T, corners[0]))
+    return cv2.warpAffine(mask, affine, frame_size, flags=cv2.INTER_NEAREST) > 0
+
+
+def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_masks=None, *,
+                 relaxed_jaw=False, jaw_fringe_counts=None, jaw_face_masks=None, measured_jaw=None):
     cameras, positions, reliability = {}, {}, {}
     silhouette, frames = {}, {}
     reference_size = np.array([outlines["reference_width"], outlines["reference_height"]])
@@ -39,6 +46,7 @@ def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_
             source_size = np.array([int(archive["native_width"]), int(archive["native_height"])])
             frame = archive["native_to_frame"]
         h, w = depth.shape
+        raw_valid = valid
         outline = frame_polygon(outlines["polygons"][view], source_size, reference_size, frame)
         mask = polygon_mask(outline, depth.shape)
         depth_poly = outlines.get("depth_polygons", {}).get(view) if refine_crown_edge else None
@@ -52,12 +60,15 @@ def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_
             bounds = frame_polygon(limit, source_size, reference_size, frame)
             capture_limit = polygon_mask(bounds, depth.shape)
             if depth_envelope is not None:
-                valid &= capture_limit > 0
+                valid = raw_valid & (capture_limit > 0)
         if not np.any(valid & (mask > 0)):
             raise ValueError(f"No depth samples inside the head outline for {view}")
         frames[view] = {"depth": depth, "confidence": conf, "valid": valid, "mask": mask,
                         "intrinsics": intrinsics, "world_to_camera": world_to_camera, "capture_limit": capture_limit,
                         "depth_envelope": depth_envelope}
+        if jaw_face_masks and view in jaw_face_masks:
+            frames[view]["jaw_face_mask"] = frame_mask(jaw_face_masks[view], source_size, (w, h), frame)
+            frames[view]["raw_valid"] = raw_valid
         center = -world_to_camera[:3, :3].T @ world_to_camera[:3, 3]
         front_center = center @ front[:3, :3].T + front[:3, 3]
         cameras[view] = {
@@ -82,14 +93,22 @@ def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_
             silhouette[view][:top] |= hull[:top]
 
     recovered = crown_depth_fringe(frames) if refine_crown_edge else {}
+    measured = {} if measured_jaw is None else measured_jaw
+    jaw_fringe = jaw_depth_fringe(frames, measured) if relaxed_jaw else {}
+    if jaw_fringe_counts is not None:
+        jaw_fringe_counts.update({view: int(np.count_nonzero(band)) for view, band in jaw_fringe.items()})
     protected = {}
     for view, frame in frames.items():
         depth, conf, mask = frame["depth"], frame["confidence"], frame["mask"]
         valid = frame["valid"] & (mask > 0)
         if refine_crown_edge:
             valid |= recovered[view]
+        if relaxed_jaw:
+            valid |= jaw_fringe[view]
         intrinsics, world_to_camera = frame["intrinsics"], frame["world_to_camera"]
-        edge_distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+        measured_band = measured.get(view, np.zeros_like(valid))
+        silhouette[view] |= measured_band
+        edge_distance = cv2.distanceTransform(mask | measured_band, cv2.DIST_L2, 5)
         # Lightly filter sensor-grid variation, avoiding blur between depths
         # across the annotated silhouette.
         support = ndimage.gaussian_filter(valid.astype(np.float32), .82)
@@ -97,17 +116,21 @@ def head_samples(depth_dir, outlines, silhouette_margin, refine_crown_edge, ear_
         depth = numerator / np.maximum(support, 1e-6)
         positions[view], reliability[view] = backproject_head(
             depth, valid, conf, edge_distance, np.linalg.inv(intrinsics), world_to_camera, front)
+        protected[view] = measured_band[valid]
         if ear_masks is not None and view in ear_masks:
             ear = cv2.resize(ear_masks[view], depth.shape[::-1], interpolation=cv2.INTER_NEAREST)
-            protected[view] = ear[valid] > 0
-            reliability[view][protected[view]] = np.maximum(reliability[view][protected[view]], .20)
+            visible_ear = ear[valid] > 0
+            protected[view] |= visible_ear
+            reliability[view][visible_ear] = np.maximum(reliability[view][visible_ear], .20)
     if silhouette_margin:
         positions, reliability = constrain_samples(front, cameras, silhouette, positions, reliability,
-                                                   silhouette_margin, protected)
+                                                   silhouette_margin, protected, relaxed_jaw=relaxed_jaw,
+                                                   frames=frames)
     return front, cameras, positions, reliability, {v: int(m.sum()) for v, m in recovered.items()}
 
 
-def constrain_samples(front, cameras, masks, positions, reliability, margin, protected=None):
+def constrain_samples(front, cameras, masks, positions, reliability, margin, protected=None, *,
+                      relaxed_jaw=False, frames=None):
     fields = {
         view: cv2.distanceTransform(mask, cv2.DIST_L2, 5)
         - cv2.distanceTransform(1 - mask, cv2.DIST_L2, 5)
@@ -124,9 +147,13 @@ def constrain_samples(front, cameras, masks, positions, reliability, margin, pro
             jaw[protected[source]] = 0
         lower_mask = jaw > 0
         clear = np.full(len(xyz), np.inf, dtype=np.float32)
+        confirmed = np.zeros(len(xyz), bool)
         for view in VIEWS:
             if view == source:
                 continue
+            if relaxed_jaw:
+                target = frames[view]
+                target_valid = target["valid"].astype(np.uint8)
             pose = np.asarray(cameras[view]["world_to_camera"])
             matrix = np.asarray(cameras[view]["intrinsics"])
             local = xyz @ pose[:3, :3].T + pose[:3, 3]
@@ -141,8 +168,16 @@ def constrain_samples(front, cameras, masks, positions, reliability, margin, pro
                     borderMode=cv2.BORDER_CONSTANT, borderValue=-1000,
                 )[0]
                 clear[start:end] = np.minimum(clear[start:end], signed)
+                if relaxed_jaw:
+                    z = local[start:end, 2].astype(np.float32)
+                    sampled = cv2.remap(target["depth"], x[None], y[None], cv2.INTER_NEAREST)[0]
+                    valid = cv2.remap(target_valid, x[None], y[None], cv2.INTER_NEAREST)[0]
+                    confirmed[start:end] |= (signed >= 0) & (valid > 0) & (np.abs(sampled - z) <= .035 * z)
         effective_margin = margin + (1 - jaw) * 135
-        keep = ~lower_mask | (clear >= -effective_margin)
+        supported = clear >= -effective_margin
+        if relaxed_jaw:
+            supported |= confirmed & (clear >= -(effective_margin + 1.5 * margin * jaw))
+        keep = ~lower_mask | supported
         positions[source] = positions[source][keep]
         taper = smoothstep((clear + effective_margin) / margin)
         reliability[source] = reliability[source][keep] * (1 - jaw[keep] * .76 * (1 - taper[keep]))
@@ -160,7 +195,7 @@ def radial_observations(cameras, points, weights, depth_offset):
     return pivot, observations
 
 
-def radius_map(observations, lower, upper, height, width, clean_boundary, refine_crown_edge):
+def radius_map(observations, lower, upper, height, width, clean_boundary, refine_crown_edge, *, relaxed_jaw=False):
     cutoff = max(2.2, width / 240)
     shape = height, width
     grid_weights, grid_radii, counts = [], [], []
@@ -194,7 +229,15 @@ def radius_map(observations, lower, upper, height, width, clean_boundary, refine
     if clean_boundary:
         beta = np.linspace(lower[1], upper[1], height)
         rounded = ndimage.binary_opening(domain, iterations=4)
-        domain[beta > .30] = rounded[beta > .30]
+        if relaxed_jaw:
+            # Recover only angular cells that share measured support with the
+            # main surface. A small opening seeds the clean region without
+            # shaving away its connected, observed lower rim.
+            supported = domain & (observed | rounded)
+            kept = ndimage.binary_propagation(rounded, mask=supported)
+            domain[beta > .30] = kept[beta > .30]
+        else:
+            domain[beta > .30] = rounded[beta > .30]
         # Support a narrow cradle-shaped gap bracketed by observed hair. The
         # kernel is wider across the crown than down the forehead.
         kernel_width = 2 * round(width * .05) + 1
@@ -316,11 +359,142 @@ def complete_surface(values, domain, observed, lower, upper, pivot, camera, land
     }
 
 
+def observe_chin(points, record):
+    depth, chin_pixels, pose, intrinsics = record
+    local = points @ pose[:3, :3].T + pose[:3, 3]
+    z = local[:, 2]
+    xy = np.rint((local @ intrinsics.T)[:, :2] / np.maximum(z[:, None], 1e-7))
+    h, w = depth.shape
+    inside = (z > 0) & (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+    x, y = xy.clip(0, [w - 1, h - 1]).astype(np.int32).T
+    seen = inside & chin_pixels[y, x]
+    return seen, (z - depth[y, x]) / np.maximum(z, 1e-7)
+
+
+def limit_chin_extension(values, delta, domain, rays, pivot, front, outlines, scale):
+    """Stop an outward correction from crossing a visible chin contour in another photo."""
+    limit = np.ones_like(values)
+    for support, outside, pose, intrinsics in outlines:
+        offsets = []
+        for radius in (values, values + delta):
+            world = (pivot + radius[..., None] * rays - front[:3, 3]) @ front[:3, :3]
+            local = world @ pose[:3, :3].T + pose[:3, 3]
+            xy = (local @ intrinsics.T)[..., :2] / np.maximum(local[..., 2:], 1e-7)
+            xy = xy.astype(np.float32)
+            offsets.append(cv2.remap(outside, xy, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+        observed = cv2.remap(support, xy, None, cv2.INTER_NEAREST) > 0
+        old, new = offsets
+        # Account for sampling error in the face outline and allow a pre-existing
+        # projection discrepancy to coexist with the local chin fit.
+        allowance = np.maximum(old + .10, max(2., .0022 * outside.shape[0]))
+        fraction = np.clip((allowance - old) / np.maximum(new - old, 1e-6), 0, 1)
+        limit = np.minimum(limit, np.where(observed, fraction, 1.))
+    # Extend the restricted neighborhood before smoothing so a single blocked
+    # camera ray cannot leave a narrow crease in the corrected chin.
+    limit = ndimage.minimum_filter(limit, size=2 * round(4 * scale) + 1)
+    sigma = 5 * scale
+    smooth = ndimage.gaussian_filter(limit * domain, sigma) / np.maximum(
+        ndimage.gaussian_filter(domain.astype(float), sigma), 1e-8)
+    return delta * smooth.clip(0, 1)
+
+
+def chin_rim_candidate(values, domain, observed, lower, upper, pivot, front, observations,
+                       depth_dir, cameras, landmarks, face_masks, vertices, faces):
+    """Fit a recessed chin rim to farther radii supported by actual face depth."""
+    height, width = values.shape
+    yaw, pitch = np.meshgrid(np.linspace(lower[0], upper[0], width), np.linspace(lower[1], upper[1], height))
+    scale = height / 380
+    clearance = ndimage.distance_transform_edt(domain)
+    taper = ((1 - smoothstep(clearance, 4 * scale, 42 * scale)) * smoothstep(pitch, .91, 1.08)
+             * (1 - smoothstep(np.abs(yaw), .50, 1.15)))
+    region = domain & observed & (taper > 0)
+    rays = np.stack((np.cos(pitch) * np.sin(yaw), np.sin(pitch), -np.cos(pitch) * np.cos(yaw)), axis=-1)
+    supported = values.copy()
+    records = {}
+    outlines = []
+    for view in VIEWS:
+        camera = cameras[view]
+        with np.load(depth_dir / f"{view}.npz", allow_pickle=False) as image:
+            depth, valid = image["depth"], image["valid"]
+        frame = np.asarray(camera["frame_from_native"])
+        points = np.asarray(landmarks[view]) @ frame[:2, :2].T + frame[:2, 2]
+        chin = points[8]
+        eye = .5 * (np.linalg.norm(points[36] - points[39]) + np.linalg.norm(points[42] - points[45]))
+        face = frame_mask(face_masks[view], np.asarray(camera["native_size_wh"]), depth.shape[::-1], frame)
+        row, column = np.ogrid[:depth.shape[0], :depth.shape[1]]
+        chin_window = ((np.abs(column - chin[0]) <= 1.2 * eye)
+                       & (row >= chin[1] - .55 * eye) & (row <= chin[1] + .85 * eye))
+        chin_valid = valid & np.isfinite(depth) & (depth > 0) & chin_window
+        chin_pixels = chin_valid & face
+        pose = np.asarray(camera["world_to_camera"])
+        intrinsics = np.asarray(camera["intrinsics"])
+        records[view] = (depth, chin_pixels, pose, intrinsics)
+        distance = cv2.distanceTransform((~face).astype(np.uint8), cv2.DIST_L2, 5)
+        outlines.append((chin_valid.astype(np.uint8), distance, pose, intrinsics))
+
+    for view, record in records.items():
+        counts, weights, radii = radial_bins(*observations[view], lower, upper, width, height)
+        strength = ndimage.gaussian_filter(weights, 1.25)
+        radius = ndimage.gaussian_filter(radii, 1.25) / np.maximum(strength, 1e-12)
+        close = ndimage.distance_transform_edt(counts == 0) <= max(2.8, width / 240)
+        y, x = np.nonzero(region & close & (strength > .007) & (radius > values))
+        radius = radius[y, x]
+        world = (pivot + radius[:, None] * rays[y, x] - front[:3, 3]) @ front[:3, :3]
+        seen, residual = observe_chin(world, record)
+        agree = seen & (np.abs(residual) <= .026)
+        for other in VIEWS:
+            if other != view:
+                seen, residual = observe_chin(world, records[other])
+                agree &= ~(seen & (residual < -.024))
+        yi, xi, ri = y[agree], x[agree], radius[agree]
+        supported[yi, xi] = np.maximum(supported[yi, xi], ri)
+
+    delta = np.minimum(supported - values, .085 * values) * taper * domain
+    # Spread only the low-frequency correction so the supported rim joins the
+    # interior chin with a gradual change in slope.
+    sigma = 7 * scale
+    delta = ndimage.gaussian_filter(delta, sigma) / np.maximum(ndimage.gaussian_filter(domain.astype(float), sigma), 1e-8)
+    delta *= ((1 - smoothstep(clearance, 42 * scale, 54 * scale)) * smoothstep(pitch, .86, .91)
+              * (1 - smoothstep(np.abs(yaw), 1.15, 1.30)))
+    delta = limit_chin_extension(values, delta, domain, rays, pivot, front, outlines, scale)
+    adjusted, _, _ = make_mesh(values + delta, domain, lower, upper, pivot, front)
+    stats = {}
+    contours_preserved = True
+    for (view, (depth, chin_pixels, pose, intrinsics)), (valid, distance, _, _) in zip(records.items(), outlines):
+        counts = []
+        spill = []
+        outside = (valid > 0) & (distance > max(2., .0022 * depth.shape[0]))
+        target = depth[chin_pixels]
+        for points in (vertices, adjusted):
+            local = points @ pose[:3, :3].T + pose[:3, 3]
+            z = local[:, 2]
+            xy = (local @ intrinsics.T)[:, :2] / np.maximum(z[:, None], 1e-7)
+            _, _, _, model_depth, _ = rasterize(xy.astype(np.float32), faces, *depth.shape[::-1], z.astype(np.float32))
+            counts.append(int(np.count_nonzero(np.abs(model_depth[chin_pixels] - target) <= .035 * target)))
+            spill.append(int(np.count_nonzero(outside & np.isfinite(model_depth))))
+        observed_pixels = int(chin_pixels.sum())
+        contours_preserved &= spill[1] - spill[0] <= max(8, .02 * observed_pixels)
+        stats[view] = {"observed_pixels": observed_pixels, "depth_agreement_before_after": counts,
+                       "outside_photo_contour_before_after": spill}
+    gains = [item["depth_agreement_before_after"][1] - item["depth_agreement_before_after"][0] for item in stats.values()]
+    total = sum(item["observed_pixels"] for item in stats.values())
+    accepted = contours_preserved and min(gains) >= -max(2, .003 * total) and sum(gains) >= max(8, .006 * total)
+    return (adjusted - vertices if accepted else None), {"candidate_accepted": bool(accepted), "views": stats}
+
+
 def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, record_support=False, *,
-                refine_crown_edge=False, front_landmarks=None, ear_masks=None):
+                refine_crown_edge=False, front_landmarks=None, ear_masks=None, relaxed_jaw=False, jaw_face_masks=None,
+                chin_landmarks=None):
     cv2.setNumThreads(4)
+    if chin_landmarks is not None and not jaw_face_masks:
+        raise ValueError("Chin fitting needs original face masks in addition to landmarks")
     spec = json.loads(roi.read_text(encoding="utf-8"))
-    front, cameras, points, weights, recovered = head_samples(depth, spec, silhouette_margin, refine_crown_edge, ear_masks)
+    jaw_fringe_counts = {}
+    measured_jaw = {}
+    front, cameras, points, weights, recovered = head_samples(depth, spec, silhouette_margin, refine_crown_edge,
+                                                              ear_masks, relaxed_jaw=relaxed_jaw,
+                                                              jaw_fringe_counts=jaw_fringe_counts,
+                                                              jaw_face_masks=jaw_face_masks, measured_jaw=measured_jaw)
     pivot, observations = radial_observations(cameras, points, weights, depth_offset)
     all_angles = np.concatenate([observation[0] for observation in observations.values()])
     lower, upper = np.quantile(all_angles, [.00015, .99985], axis=0)
@@ -333,7 +507,7 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
     for _ in range(3):
         width = round(height * aspect)
         values, domain, metrics, observed = radius_map(observations, lower, upper, height, width, bool(silhouette_margin),
-                                                       refine_crown_edge)
+                                                       refine_crown_edge, relaxed_jaw=relaxed_jaw)
         if front_landmarks is not None:
             values, domain, completion = complete_surface(values, domain, observed, lower, upper, pivot,
                                                           cameras["F"], np.asarray(front_landmarks))
@@ -348,6 +522,13 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
         x = np.rint((uv[:, 0]-.025)*(width-1)/.95).astype(int)
         y = np.rint((.975-uv[:, 1])*(values.shape[0]-1)/.95).astype(int)
         extra["depth_supported"] = observed[y, x]
+    if chin_landmarks is not None:
+        displacement, metrics["chin_rim"] = chin_rim_candidate(
+            values, domain, observed, lower, upper, pivot, front, observations,
+            depth, cameras, chin_landmarks, jaw_face_masks, vertices, faces,
+        )
+        if displacement is not None:
+            extra["chin_displacement"] = displacement
     np.savez_compressed(output / "mesh.npz", vertices=vertices, faces=faces, uv=uv, **extra)
     (output / "camera.json").write_text(json.dumps({"views": cameras}, indent=2)+"\n", encoding="utf-8")
     report = {
@@ -371,6 +552,12 @@ def reconstruct(depth, roi, output, target, depth_offset, silhouette_margin, rec
         report["recovered_crown_depth_pixels"] = recovered
         if "depth_polygons" in spec:
             report["depth_outline"] = "upper_convex_envelope"
+    if relaxed_jaw:
+        report["lower_rim_support"] = "connected measured depth with soft cross-view weighting"
+        report["recovered_lower_depth_pixels"] = jaw_fringe_counts
+    if jaw_face_masks:
+        np.savez_compressed(output / "measured_jaw.npz", **measured_jaw)
+        report["semantic_lower_rim_depth_pixels"] = {view: int(band.sum()) for view, band in measured_jaw.items()}
     (output / "geometry_report.json").write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
 

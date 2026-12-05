@@ -3,10 +3,112 @@ import unittest
 import cv2
 import numpy as np
 
-from head_depth_boundary import crown_depth_fringe, crown_edge_gaps, upper_head_envelope
+from fuse_head_case9 import constrain_samples, limit_chin_extension, observe_chin
+from head_depth_boundary import crown_depth_fringe, crown_edge_gaps, jaw_depth_fringe, upper_head_envelope
 
 
 class HeadDepthBoundaryTest(unittest.TestCase):
+    def test_chin_correction_is_limited_by_a_visible_contour(self):
+        values = np.ones((6, 6))
+        domain = np.ones_like(values, dtype=bool)
+        rays = np.broadcast_to([2., 0., -1.], (*values.shape, 3))
+        pivot = np.array([0., 0., 4.])
+        intrinsics = np.diag([10., 10., 1.])
+        outside = np.tile(np.maximum(np.arange(25) - 10, 0), (8, 1)).astype(np.float32)
+        valid = np.ones_like(outside, dtype=np.uint8)
+
+        kept = limit_chin_extension(values, values, domain, rays, pivot, np.eye(4),
+                                    [(valid, outside, np.eye(4), intrinsics)], 1.)
+        missing = limit_chin_extension(values, values, domain, rays, pivot, np.eye(4),
+                                       [(np.zeros_like(valid), outside, np.eye(4), intrinsics)], 1.)
+
+        self.assertTrue((kept < .25).all())
+        np.testing.assert_allclose(missing, values)
+
+    def test_chin_depth_checks_only_observed_face_rays(self):
+        depth = np.ones((5, 5))
+        face = np.zeros_like(depth, dtype=bool)
+        face[2, 2] = True
+        points = np.array([[2., 2., 1.], [1.8, 1.8, .9], [2.2, 2.2, 1.1], [3., 2., 1.], [-3., 2., 1.]])
+
+        observed, residual = observe_chin(points, (depth, face, np.eye(4), np.eye(3)))
+
+        np.testing.assert_array_equal(observed, [True, True, True, False, False])
+        self.assertEqual(residual[0], 0.)
+        self.assertLess(residual[1], -.024)
+        self.assertGreater(residual[2], .024)
+
+    def test_measured_jaw_survives_fixture_clip_and_occlusion_with_source_evidence(self):
+        mask = np.zeros((110, 110), np.uint8)
+        mask[7:100, 10:80] = 1
+        other_mask = np.zeros_like(mask)
+        other_mask[7:100, 10:100] = 1
+        capture = np.ones_like(mask)
+        capture[:, 80:] = 0
+        face = np.zeros_like(mask, dtype=bool)
+        face[69:95, 78:84] = True
+        frames = {
+            view: {"mask": outline, "valid": np.ones_like(mask, dtype=bool),
+                   "depth": np.full(mask.shape, 1. if view == "L" else .8),
+                   "confidence": np.ones(mask.shape), "world_to_camera": np.eye(4),
+                   "intrinsics": np.eye(3), "capture_limit": None}
+            for view, outline in (("F", other_mask), ("L", mask), ("R", other_mask))
+        }
+        left = frames["L"]
+        left.update(capture_limit=capture, valid=capture > 0, raw_valid=np.ones_like(face), jaw_face_mask=face)
+        left["raw_valid"][76, 81] = False
+        left["depth"][80, 81] = 1.1
+        frames["F"]["depth"][84, 81] = 1.2
+        measured = {}
+        fringe = jaw_depth_fringe(frames, measured)["L"]
+
+        self.assertTrue(fringe[72, 81])
+        self.assertTrue(measured["L"][72, 81])
+        self.assertFalse(fringe[72, 84])  # outside the source face mask
+        self.assertFalse(fringe[76, 81])  # missing source depth
+        self.assertFalse(fringe[80, 81])  # source depth discontinuity
+        self.assertFalse(fringe[84, 81])  # another camera sees farther through the point
+
+        # When the other cameras lack coverage, prioritise a continuous,
+        # confident face measurement from the source camera.
+        other_mask[:, 80:] = 0
+        left["confidence"][73, 81] = .5
+        face[98:103, 39:43] = True
+        capture[100:, :] = 0
+        left["valid"] = capture > 0
+        fringe = jaw_depth_fringe(frames)["L"]
+        self.assertTrue(fringe[72, 81])
+        self.assertTrue(fringe[101, 41])  # measured chin clipped by the fixture
+        self.assertFalse(fringe[73, 81])  # low confidence without a second observation
+        self.assertFalse(fringe[76, 81])
+        self.assertFalse(fringe[80, 81])
+        self.assertFalse(fringe[102, 41])  # beyond the local chin band
+        left.pop("jaw_face_mask")
+        self.assertFalse(jaw_depth_fringe(frames)["L"].any())
+
+    def test_jaw_relaxation_requires_depth_agreement_in_a_second_view(self):
+        masks = {view: np.ones((80, 80), np.uint8) for view in ("F", "L", "R")}
+        masks["L"][:, :35] = 0
+        cameras = {view: {"world_to_camera": np.eye(4), "intrinsics": np.eye(3)} for view in masks}
+        # The lower point is fifteen pixels outside L's mask, but projects
+        # onto the head with the same depth in R.
+        positions = {"F": np.array([[20., 10., 1.], [20., 32., 1.], [20., 64., 1.]]),
+                     "L": np.empty((0, 3)), "R": np.empty((0, 3))}
+        weights = {view: np.ones(len(points)) for view, points in positions.items()}
+        frames = {view: {"depth": np.ones((80, 80), np.float32), "valid": mask > 0}
+                  for view, mask in masks.items()}
+
+        def filtered(relax):
+            return constrain_samples(np.eye(4), cameras, masks, positions.copy(), weights.copy(), 10,
+                                     relaxed_jaw=relax, frames=frames)
+
+        self.assertEqual(len(filtered(False)[0]["F"]), 2)
+        retained, confidence = filtered(True)
+        self.assertEqual(len(retained["F"]), 3)
+        self.assertLess(confidence["F"][-1], 1.)
+        frames["R"]["depth"][64, 20] = 1.2
+        self.assertEqual(len(filtered(True)[0]["F"]), 2)
+
     def test_convex_envelope_bridges_crown_but_preserves_jaw_indentation(self):
         polygon = np.array([(12, 30), (20, 12), (32, 12), (38, 24), (44, 12), (56, 12),
                             (64, 28), (60, 53), (44, 53), (42, 65), (24, 65), (15, 52)], np.int32)

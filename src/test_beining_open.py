@@ -4,11 +4,26 @@ import cv2
 import numpy as np
 
 from beining_display_crown import check_open_rim, display_crown
-from beining_forehead import approve_forehead, forehead_weight
+from beining_forehead import approve_forehead, forehead_weight, frontal_hairline_field
 from beining_overlap import matches
 
 
 class TestMeasuredSurface(unittest.TestCase):
+    def test_frontal_hairline_straddles_the_hair_edge_and_stops_above_the_brows(self):
+        hair = np.zeros((200, 200), bool)
+        hair[15:80, 40:160] = True
+        landmarks = np.zeros((68, 2))
+        landmarks[36:42] = [70, 135]
+        landmarks[42:48] = [130, 135]
+
+        field = frontal_hairline_field(hair, landmarks)
+
+        self.assertEqual(field[75, 100], 1.)
+        self.assertEqual(field[85, 100], 1.)
+        self.assertEqual(field[115, 100], 0.)
+        self.assertEqual(field[85, 15], 0.)
+        self.assertFalse(frontal_hairline_field(np.zeros_like(hair), landmarks).any())
+
     def test_forehead_region_tracks_eye_axis_and_does_not_cross_sides_or_include_eyes(self):
         landmarks = np.zeros((68, 2))
         landmarks[36:42] = [50, 80]

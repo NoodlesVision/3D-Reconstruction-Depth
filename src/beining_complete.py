@@ -18,13 +18,16 @@ from audit_head_fusion import filtered_render, mip_chain, save_panels, screen_su
 from beining_camera_fit import calibrate
 from beining_delivery import install_viewer, load
 from beining_feature_stereo import apply_surface_fit
+from beining_forehead import anchor_frontal_hairline, frontal_hairline_field
 from beining_inputs import VIEWS, write_json
+from beining_overlap import facial_mask
 from beining_photo_binding import bind_photos
 from face_refinement_quality import verify_local_geometry
 from file_hash import digest
-from fuse_head_case9 import reconstruct
+from fuse_head_case9 import frame_mask, reconstruct
 from mesh_topology import edge_counts
-from texture_head_case9 import bake, project, rasterize, read_mesh, smoothstep
+from texture_head_case9 import (bake, load_camera, project, rasterize, read_mask, read_mesh,
+                                smoothstep, write_package)
 
 
 def fit_ear_rim(mesh, cameras, inputs, ears):
@@ -82,6 +85,21 @@ def fit_ear_rim(mesh, cameras, inputs, ears):
     return audit
 
 
+def apply_chin_rim(mesh, displacement, report):
+    report["applied"] = False
+    if displacement is None:
+        return
+    candidate = mesh["vertices"] + displacement
+    protected = (displacement == 0).all(axis=1)
+    checks = verify_local_geometry(mesh["vertices"], candidate, mesh["faces"], protected)
+    report["geometry_checks"] = checks
+    minimum_cosine = checks["changed_face_normal_cosine"]["min"]
+    report["max_normal_rotation_degrees"] = float(np.rad2deg(np.arccos(np.clip(minimum_cosine, -1, 1))))
+    report["applied"] = checks["accepted"] and report["max_normal_rotation_degrees"] <= 20
+    if report["applied"]:
+        mesh["vertices"] = candidate
+
+
 def build_geometry(inputs, work, face_mesh):
     sources = load(inputs / "sources.json")["views"]
     masks = inputs / "head_rois.json"
@@ -98,8 +116,11 @@ def build_geometry(inputs, work, face_mesh):
     surface = work / "surface"
     ears = {view: cv2.imread(str(inputs / f"ears_{view}.png"), cv2.IMREAD_GRAYSCALE)
             for view in VIEWS if (inputs / f"ears_{view}.png").is_file()}
+    jaw_masks = {view: facial_mask(inputs, view, sources[view]["sha256"]) for view in VIEWS}
+    landmarks = {view: sources[view]["landmarks68_native"] for view in VIEWS}
     reconstruct(depth, masks, surface, 178000, .73, 10, record_support=True,
-                refine_crown_edge=True, front_landmarks=sources["F"]["landmarks68_native"], ear_masks=ears)
+                refine_crown_edge=True, front_landmarks=landmarks["F"], ear_masks=ears,
+                relaxed_jaw=True, jaw_face_masks=jaw_masks, chin_landmarks=landmarks)
     cameras = load(surface / "camera.json")["views"]
     geometry = load(surface / "geometry_report.json")
     with np.load(surface / "mesh.npz", allow_pickle=False) as saved:
@@ -113,11 +134,51 @@ def build_geometry(inputs, work, face_mesh):
     depth = apply_surface_fit(mesh, cameras, sources, photos, depth, work / "fitted", alignment)
     depth = bind_photos(mesh, cameras, sources, photos, depth, work / "projection", alignment)
     geometry["ear_rim_refinement"] = fit_ear_rim(mesh, cameras, inputs, ears)
+    apply_chin_rim(mesh, mesh.pop("chin_displacement", None), geometry["chin_rim"])
     np.savez_compressed(surface / "mesh.npz", **mesh)
     write_json(surface / "camera.json", {"views": cameras})
     write_json(surface / "geometry_report.json", geometry)
     write_json(surface / "alignment_report.json", alignment)
     return surface, depth
+
+
+def refine_frontal_texture(inputs, depth, out):
+    hair_path = inputs / "hair_F.png"
+    if not hair_path.is_file():
+        return
+    source = load(inputs / "sources.json")["views"]["F"]
+    if digest(hair_path) != source["hair_mask_sha256"]:
+        raise ValueError("Frontal hair mask belongs to a different source photograph")
+    with np.load(out / "mesh.npz", allow_pickle=False) as saved:
+        mesh = dict(saved)
+    polygons = read_mask(inputs / "head_rois.json")
+    front, record = load_camera("F", depth, inputs / "photos", polygons, mesh["vertices"].astype(np.float32), mesh["faces"])
+    camera = load(out / "camera.json")["views"]["F"]
+    if (record["photo_sha256"] != source["sha256"]
+            or not np.allclose(front.world_to_camera, camera["world_to_camera"])
+            or not np.allclose(front.intrinsics, camera["intrinsics"])):
+        raise ValueError("Frontal hair projection differs from the atlas camera")
+    transform = np.linalg.inv(front.frame_to_native)
+    landmarks = np.asarray(source["landmarks68_native"]) @ transform[:2, :2].T + transform[:2, 2]
+    hair = frame_mask(cv2.imread(str(hair_path), cv2.IMREAD_GRAYSCALE), np.asarray(source["native_wh"]),
+                      front.depth.shape[::-1], transform)
+    field = frontal_hairline_field(hair, landmarks)
+    texture_path = out / "face_texture.png"
+    with Image.open(texture_path) as image:
+        atlas = np.asarray(image.convert("RGB"))
+    updated, anchored, audit = anchor_frontal_hairline(atlas, mesh, front, field)
+    report = load(out / "texture_report.json")
+    report["frontal_hairline"] = dict(audit, source="F", photo_sha256=record["photo_sha256"])
+    if audit["applied"]:
+        Image.fromarray(updated).save(texture_path, compress_level=3)
+        preview_path = out / "texture_sources.jpg"
+        with Image.open(preview_path) as image:
+            preview = np.asarray(image.convert("RGB")).copy()
+        direct = cv2.resize(anchored.astype(np.uint8), preview.shape[1::-1], interpolation=cv2.INTER_NEAREST_EXACT) > 0
+        preview[direct] = report["source_preview_rgb"]["F"]
+        Image.fromarray(preview).save(preview_path, quality=92)
+        write_package(out, name="face", texture_name="face_texture.png")
+    write_json(out / "texture_report.json", report)
 
 
 def bake_surface(inputs, surface, depth, out):
@@ -128,10 +189,15 @@ def bake_surface(inputs, surface, depth, out):
     mesh["uv"] = (uv - uv.min(0)) / np.ptp(uv, axis=0)
     np.savez_compressed(out / "mesh.npz", **mesh)
     print("Baking the continuous head chart from the three original photos", flush=True)
+    with np.load(surface / "measured_jaw.npz", allow_pickle=False) as masks:
+        measured_jaw = dict(masks)
+    sources = load(inputs / "sources.json")["views"]
+    face_masks = [facial_mask(inputs, view, sources[view]["sha256"]) for view in VIEWS]
     bake(argparse.Namespace(mesh=out / "mesh.npz", inference=depth, images=inputs / "photos",
                             masks=inputs / "head_rois.json", native_density=True, gutter=14,
                             graphcut_seams=True, seam_leveling=True, strict_depth=.04,
-                            relaxed_depth=.105, complete_chart=True), out)
+                            relaxed_depth=.105, complete_chart=True, mask_extensions=measured_jaw,
+                            face_masks=face_masks), out)
     texture = load(out / "texture_report.json")
     inset = texture["gutter_texels"] / np.asarray(texture["atlas_wh"])
     mesh["uv"] = mesh["uv"] * (1 - 2 * inset) + inset
@@ -139,6 +205,7 @@ def bake_surface(inputs, surface, depth, out):
     for name in ("camera.json", "geometry_report.json", "alignment_report.json"):
         shutil.copyfile(surface / name, out / name)
     shutil.copyfile(depth / "report.json", out / "depth_report.json")
+    refine_frontal_texture(inputs, depth, out)
 
 
 def geometry_metrics(vertices, faces):
@@ -261,7 +328,9 @@ def finish_delivery(inputs, out, reference=None):
                                   ("head.mtl", "face.mtl"), ("head.png", "face_texture.png")):
         page = page.replace(original, replacement)
     page = page.replace('<li><a href="./rim_comparison.jpg">顶部和下颌修整前后</a></li>',
-                        '<li><a href="./face_texture.png" target="_blank" rel="noopener">连续 UV 展开图</a></li>')
+                        '<li><a href="./face_texture.png" target="_blank" rel="noopener">连续 UV 展开图</a></li>'
+                        '<li><a href="./texture_sources.jpg">纹理来源图</a>'
+                        '（蓝色正照，橙色左照，绿色右照，灰色缺少直接采样，深灰为 UV 外）</li>')
     page = page.replace("查看本组覆盖率和原照误差", "查看头部覆盖率和网格统计")
     viewer.write_text(page, encoding="utf-8")
     print(f"Verified case {inputs.name}: {len(vertices):,} vertices, {len(faces):,} triangles, "
