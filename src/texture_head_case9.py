@@ -460,7 +460,7 @@ def visible_audit(camera, uv, uv_faces, sources):
     }
 
 
-def bake(args, out, *, keep_photo_sources=False):
+def bake(args, out, *, v3_helper=None):
     vertices, faces, uv, uv_faces = read_mesh(args.mesh)
     if uv is None:
         raise ValueError("V5 requires the angular UV chart from the radial fusion stage")
@@ -500,7 +500,8 @@ def bake(args, out, *, keep_photo_sources=False):
         strategy, charts = "native UV with inset", None
     selection = None
     planned = None
-    if args.graphcut_seams or args.seam_leveling:
+    observations = scores = None
+    if args.graphcut_seams or (args.seam_leveling and v3_helper is None):
         observations, scores = control_observations(control_size(width, height), uv, uv_faces, geometry,
                                                     faces, normals, cameras, args.strict_depth, args.relaxed_depth)
     if args.graphcut_seams:
@@ -542,7 +543,15 @@ def bake(args, out, *, keep_photo_sources=False):
         raise ValueError("No atlas texels passed photo visibility. Check the camera frame, mesh winding, and masks.")
     leveling = None
     if args.seam_leveling:
-        leveling = apply_seam_leveling(color, source, observations, np.moveaxis(scores > 0, -1, 0))
+        if v3_helper is None:
+            leveling = apply_seam_leveling(color, source, observations, np.moveaxis(scores > 0, -1, 0))
+        else:
+            from beining_v3_seams import correct_seams
+
+            del observations, scores
+            color, leveling = correct_seams(color, source, (geometry, faces, uv, uv_faces, normals),
+                                            (ids, bary_a, bary_b), cameras,
+                                            (args.strict_depth, args.relaxed_depth), helper=v3_helper, output_dir=out)
         print(json.dumps({"seam_leveling": leveling}), flush=True)
     harmonization = None
     face_masks = getattr(args, "face_masks", None)
@@ -562,7 +571,6 @@ def bake(args, out, *, keep_photo_sources=False):
     recovered_count = sum(recovered.values()) if recovered is not None else 0
     support_count += recovered_count
     complete = getattr(args, "complete_chart", False)
-    photo_sources = source.copy() if keep_photo_sources else None
     del ids, bary_a, bary_b, cameras, loaded
     gap_radius = min(args.gutter, max(1, round(max(width, height) / 512)))
     if complete:
@@ -620,7 +628,6 @@ def bake(args, out, *, keep_photo_sources=False):
     if complete and matched:
         report["lower_photo_boundary_tone_texels"] = matched
     (out / "texture_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    return photo_sources
 
 
 def main():

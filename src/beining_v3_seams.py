@@ -1,4 +1,4 @@
-"""Apply the SDK190 V3 display correction to a finished continuous UV atlas."""
+"""Apply SDK190 V3 at the continuous UV seam correction stage."""
 
 import json
 import subprocess
@@ -8,12 +8,9 @@ from time import monotonic
 
 import cv2
 import numpy as np
-from PIL import Image
 
-from beining_inputs import write_json
 from head_texture_seams import boundary_jump
-from texture_head_case9 import (VIEWS, control_observations, load_camera, primary_normals,
-                                project, rasterize, read_mask, read_mesh, sample_rgb, write_package)
+from texture_head_case9 import control_observations, project, sample_rgb
 
 
 SDK190_REVISION = "aee1529439f5d5071a765f6538d07b88da640db9"
@@ -27,16 +24,12 @@ def stripes(height):
     return (slice(top, min(top + STRIPE_ROWS, height)) for top in range(0, height, STRIPE_ROWS))
 
 
-def selected_photo_colors(baseline, sources, mesh, cameras):
-    vertices, faces, uv, uv_faces = mesh
-    height, width = sources.shape
-    xy = ((uv * [1, -1] + [0, 1]) * [width, height] - .5).astype(np.float32)
-    ids, a, b, unused, overlap = rasterize(xy, uv_faces, width, height, np.empty(0, np.float32))
-    del unused
-    if overlap or np.any((ids < 0) & (sources >= 0)):
+def selected_photo_colors(baseline, sources, vertices, faces, raster, cameras):
+    ids, a, b = raster
+    if np.any((ids < 0) & (sources >= 0)):
         raise ValueError("V3 photo sources do not match the rasterized UV chart")
     raw = baseline.copy()
-    for rows in stripes(height):
+    for rows in stripes(len(sources)):
         y, x = np.nonzero(sources[rows] >= 0)
         row = y + rows.start
         weight_a = a[row, x]
@@ -55,8 +48,7 @@ def selected_photo_colors(baseline, sources, mesh, cameras):
 
 
 def prepare_native_colors(baseline, raw, sources):
-    # A finished texel may already be outside the SDK's allowed offset from its photo.
-    # Preserve it as-is so the additional pass cannot abruptly clamp that color.
+    # Preserve pre-existing color offsets beyond the SDK limit to avoid abrupt clipping.
     labels = np.array([-1, -1, 1, 0, 2], np.int16)[sources + 2]
     protected_count = 0
     for rows in stripes(len(labels)):
@@ -126,31 +118,35 @@ def read_native(path, baseline, labels):
     return corrected
 
 
-def overlay_colors(baseline, sources, mesh, cameras, depth_tolerances, helper, work):
-    vertices, faces, uv, uv_faces = mesh
+def correct_seams(baseline, sources, mesh, raster, cameras, depth_tolerances, *, helper, output_dir):
+    vertices, faces, uv, uv_faces, normals = mesh
     height, width = sources.shape
     if sources.shape != baseline.shape[:2] or min(width, height) < 8 or max(width, height) >= 32767:
         raise ValueError("Invalid continuous atlas dimensions for SDK190 V3")
-    raw = selected_photo_colors(baseline, sources, mesh, cameras)
+    raw = selected_photo_colors(baseline, sources, vertices, faces, raster, cameras)
     labels, protected_count = prepare_native_colors(baseline, raw, sources)
     scale = min(1., CONTROL_LONG_EDGE / max(width, height))
     size = (max(8, round(width * scale)), max(8, round(height * scale)))
-    observations, scores = control_observations(size, uv, uv_faces, vertices, faces,
-                                                primary_normals(vertices, faces), cameras, *depth_tolerances)
-    control, native, corrected_file, report_file = (work / name for name in
-                                                    ("control.bin", "native.bin", "corrected.bin", "report.json"))
-    rescued_count = write_control(control, observations, scores, baseline, raw, labels)
-    write_native(native, baseline, raw, labels)
-    del raw, observations, scores
-    start = monotonic()
-    subprocess.run([helper, control, native, corrected_file, report_file], check=True)
-    elapsed = monotonic() - start
-    corrected = read_native(corrected_file, baseline, labels)
+    observations, scores = control_observations(size, uv, uv_faces, vertices, faces, normals, cameras, *depth_tolerances)
+    with TemporaryDirectory(prefix=".sdk190-v3-", dir=output_dir) as temporary:
+        work = Path(temporary)
+        control, native, corrected_file, report_file = (
+            work / name for name in ("control.bin", "native.bin", "corrected.bin", "report.json")
+        )
+        rescued_count = write_control(control, observations, scores, baseline, raw, labels)
+        write_native(native, baseline, raw, labels)
+        del raw, observations, scores
+        start = monotonic()
+        subprocess.run([helper, control, native, corrected_file, report_file], check=True)
+        elapsed = monotonic() - start
+        corrected = read_native(corrected_file, baseline, labels)
+        native_report = json.loads(report_file.read_text(encoding="utf-8"))
     active = labels >= 0
     before, count = boundary_jump(baseline, sources, active)
     after, _ = boundary_jump(corrected, sources, active)
     report = {
-        "implementation": "SDK190 native C++ V3 on the final continuous UV texture",
+        "implementation": "SDK190 native C++ V3 seam correction",
+        "stage": "after GraphCut source selection, before face harmonization",
         "revision": SDK190_REVISION,
         "owner_control_centers_from_native": rescued_count,
         "outside_sdk_raw_delta_bound_protected_texels": protected_count,
@@ -159,28 +155,9 @@ def overlay_colors(baseline, sources, mesh, cameras, depth_tolerances, helper, w
         "solver_and_native_application_s": elapsed,
         "fixed_native_owner_edges": count,
         "fixed_owner_edge_mean_rgb_before_after": [float(before.mean()), float(after.mean())] if count else None,
-        "native_report": json.loads(report_file.read_text(encoding="utf-8")),
+        "fixed_owner_edge_p90_rgb_before_after": (
+            [float(np.quantile(before, .9)), float(np.quantile(after, .9))] if count else None
+        ),
+        "native_report": native_report,
     }
     return corrected, report
-
-
-def apply_v3_overlay(args, out, sources, helper):
-    vertices, faces, uv, uv_faces = read_mesh(args.mesh)
-    mesh = (vertices.astype(np.float32), faces, uv, uv_faces)
-    polygons = read_mask(args.masks)
-    cameras = [load_camera(view, args.inference, args.images, polygons, mesh[0], faces,
-                           mask_extension=args.mask_extensions.get(view))[0] for view in VIEWS]
-    texture_path = out / "face_texture.png"
-    with Image.open(texture_path) as image:
-        baseline = np.asarray(image.convert("RGB"))
-    print("Applying the SDK190 V3 overlay to the final atlas", flush=True)
-    with TemporaryDirectory(prefix=".sdk190-v3-", dir=out) as temporary:
-        corrected, report = overlay_colors(baseline, sources, mesh, cameras,
-                                          (args.strict_depth, args.relaxed_depth), helper, Path(temporary))
-    if report["native_changed_texels"]:
-        Image.fromarray(corrected).save(texture_path, compress_level=3)
-        write_package(out, name="face", texture_name="face_texture.png")
-    report_path = out / "texture_report.json"
-    texture_report = json.loads(report_path.read_text(encoding="utf-8"))
-    texture_report["sdk190_v3_overlay"] = report
-    write_json(report_path, texture_report)

@@ -1,6 +1,6 @@
 # 连续 UV 三视重建
 
-`feature/continuous-uv-sdk190-v3-overlay` 基于 `feature/continuous-uv-head` 的 `7bcbc21`，在 [`src/beining_complete.py`](../src/beining_complete.py) 的成品贴图上追加 SDK190 V3 校色。也可以按 README 用 [`run_beining.py`](../run_beining.py) 运行 V5。
+`feature/continuous-uv-sdk190-v3-replacement` 基于连续 UV 流程，在 [`src/beining_complete.py`](../src/beining_complete.py) 中用 SDK190 V3 替换原接缝校正。成品贴图叠加版本可从[叠加版分支](https://github.com/NoodlesVision/3D-Reconstruction-Depth/tree/feature/continuous-uv-sdk190-v3-overlay)取得。也可以按 README 用 [`run_beining.py`](../run_beining.py) 运行 V5。
 
 ## 与 `main` 的异同
 
@@ -11,7 +11,7 @@
 | 建网密度 | 初始约 15 万顶点，后续修形和轮廓重采样决定最终数量 | 约 17.8 万顶点，按有效角度网格调整采样密度 |
 | 头顶 | 保留中央发区，沿平顺的上缘裁边 | 用已有头顶观测拟合低曲率半径场，平滑补齐部分遮挡区 |
 | 脸颊、下颌与耳缘 | 展示修形后单独恢复并修整脸颊、下颌和耳缘 | 保护有原照和连续深度支撑的下颌，成网后按原照重投影及局部网格指标验证耳缘和下巴修形 |
-| 纹理与输出 | 原照烘焙后还有正面细节保护、重叠区修整和边缘补烘焙，输出 `head.png` | 按原照投影密度计算连续 UV 图尺寸，完成 GraphCut、局部梯度校正、脸部补采样和正面发际线修整后，叠加 SDK190 V3 校色，输出 `face_texture.png` |
+| 纹理与输出 | 原照烘焙后还有正面细节保护、重叠区修整和边缘补烘焙，输出 `head.png` | 按原照投影密度计算连续 UV 图尺寸，依次完成 GraphCut、SDK190 V3 接缝校正、脸部色调协调与补采样、正面发际线修整，输出 `face_texture.png` |
 | 浏览入口 | 批次 `index.html` 和各组 `viewer.html` | 每组独立的 `viewer.html`，支持原照、纹理、灰模及自由旋转 |
 
 本机已用 0–6 和 11 号验证连续 UV 流程，最终顶点数在 177,195–178,636 之间。以 4 号为例，保存的 V5 结果有 113,940 个顶点，连续 UV 结果有 177,997 个顶点。测试照片、轮廓复核和生成结果保存在本机。
@@ -20,11 +20,11 @@
 
 11 号在 DA3-GIANT-1.1 生成的同一网格和相机上验证了侧脸原照补采样及下颌接缝修整。UV 原照覆盖由 72.1% 提升到 81.9%。`texture_report.json` 记录各机位新增原照纹素数与下颌过渡修整量。`texture_sources.jpg` 可用于查看各处纹理来源。
 
-## SDK190 V3 叠加
+## SDK190 V3 接缝校正
 
-V3 从成品 UV 保留的原照来源标签重新采样，以成品颜色为基准，求解来源接缝附近的低频校色增量。求解在长边最多 1536 像素的控制图上进行，增量应用到原尺寸纹理。有原照支持且已超过 SDK 色差上限的纹素，以及插值补色区域，沿用成品颜色。网格、相机和来源标签继续使用本次烘焙的结果。`texture_report.json` 的 `sdk190_v3_overlay` 记录求解状态、耗时和变更纹素数量。[SDK190 V3 原理](https://github.com/NoodlesVision/3D-Reconstruction/blob/aee1529439f5d5071a765f6538d07b88da640db9/docs/sdk_1_9_2.md#v3-原理与后续优化边界)
+GraphCut 选源后，V3 按来源标签重新采样原照，并以该阶段的烘焙颜色为基准，求解接缝附近的低频校色增量。求解在长边最多 1536 像素的控制图上进行，增量应用到原尺寸 UV。超过 SDK 色差上限的纹素沿用输入颜色。校色后的贴图继续进入脸部色调协调、原照补采样和边缘处理。`texture_report.json` 的 `seam_leveling` 记录 V3 的求解状态、耗时和接缝统计。[SDK190 V3 原理](https://github.com/NoodlesVision/3D-Reconstruction/blob/aee1529439f5d5071a765f6538d07b88da640db9/docs/sdk_1_9_2.md#v3-原理与后续优化边界)
 
-本机对照中，3、4、5 号的九个原照机位有七个额头接缝更接近原照的局部颜色变化。三组的正面额头平均色差均增加，部分额头托遮挡仍可见。
+本机五组同角度对照中，1、3、4、11 号成品贴图的平均接缝色差下降，5 号上升。五组的正面全脸与原照的平均色差均增加。
 
 ### 编译 V3 组件
 

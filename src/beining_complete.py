@@ -23,7 +23,6 @@ from beining_forehead import anchor_frontal_hairline, frontal_hairline_field
 from beining_inputs import VIEWS, write_json
 from beining_overlap import facial_mask
 from beining_photo_binding import bind_photos
-from beining_v3_overlay import apply_v3_overlay
 from face_refinement_quality import verify_local_geometry
 from file_hash import digest
 from fuse_head_case9 import frame_mask, reconstruct
@@ -144,7 +143,7 @@ def build_geometry(inputs, work, face_mesh):
     return surface, depth
 
 
-def refine_frontal_texture(inputs, depth, out, photo_sources=None):
+def refine_frontal_texture(inputs, depth, out):
     hair_path = inputs / "hair_F.png"
     if not hair_path.is_file():
         return
@@ -172,8 +171,6 @@ def refine_frontal_texture(inputs, depth, out, photo_sources=None):
     report = load(out / "texture_report.json")
     report["frontal_hairline"] = dict(audit, source="F", photo_sha256=record["photo_sha256"])
     if audit["applied"]:
-        if photo_sources is not None:
-            photo_sources[anchored] = 0
         Image.fromarray(updated).save(texture_path, compress_level=3)
         preview_path = out / "texture_sources.jpg"
         with Image.open(preview_path) as image:
@@ -202,7 +199,7 @@ def bake_surface(inputs, surface, depth, out, *, v3_helper=None):
                               graphcut_seams=True, seam_leveling=True, strict_depth=.04,
                               relaxed_depth=.105, complete_chart=True, mask_extensions=measured_jaw,
                               face_masks=face_masks)
-    photo_sources = bake(args, out, keep_photo_sources=v3_helper is not None)
+    bake(args, out, v3_helper=v3_helper)
     texture = load(out / "texture_report.json")
     inset = texture["gutter_texels"] / np.asarray(texture["atlas_wh"])
     mesh["uv"] = mesh["uv"] * (1 - 2 * inset) + inset
@@ -210,9 +207,7 @@ def bake_surface(inputs, surface, depth, out, *, v3_helper=None):
     for name in ("camera.json", "geometry_report.json", "alignment_report.json"):
         shutil.copyfile(surface / name, out / name)
     shutil.copyfile(depth / "report.json", out / "depth_report.json")
-    refine_frontal_texture(inputs, depth, out, photo_sources)
-    if v3_helper is not None:
-        apply_v3_overlay(args, out, photo_sources, v3_helper)
+    refine_frontal_texture(inputs, depth, out)
 
 
 def geometry_metrics(vertices, faces):
@@ -352,7 +347,7 @@ def main():
     parser.add_argument("--reference", type=Path, help="Optional prior Poisson result of the same input triplet")
     installed_helper = Path(__file__).resolve().parents[1] / "build" / "sdk190-v3" / "sdk190_v3_overlay"
     parser.add_argument("--sdk190-v3-helper", type=Path, default=installed_helper,
-                        help="Path to the compiled SDK190 V3 overlay helper")
+                        help="Path to the compiled SDK190 V3 seam correction helper")
     args = parser.parse_args()
     inputs = args.inputs.resolve(strict=True)
     output = args.output.absolute()
